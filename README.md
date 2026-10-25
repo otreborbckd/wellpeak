@@ -57,6 +57,13 @@ Requisitos: **Node.js 20.6 o superior** y **MySQL 8.0.16 o superior** corriendo 
    npm run importar -- --excel ./PULSE_carga_programa.xlsx --carpeta "./PULSE – Programa"
    ```
    `--probar` revisa plantilla y archivos sin cargar nada. El importador copia videos y PDFs a `almacen/contenido/`. Después, en la consola: *Programas* › Publicado, y en *Empresas* › asignar programa y «Liberar».
+
+   **Con S3** (`S3_CONTENIDO=s3://bucket/prefijo` en `.env`): sube a ese prefijo la carpeta `almacen/contenido/programas/<programa>/` tal como la genera el importador (por ejemplo `aws s3 sync almacen/contenido s3://bucket/prefijo`) e importa **sin** `--carpeta`:
+   ```bash
+   npm run importar -- --excel ./PULSE_carga_programa.xlsx --probar
+   npm run importar -- --excel ./PULSE_carga_programa.xlsx
+   ```
+   Busca cada módulo en `programas/<programa>/modulo-<n>/video.mp4` y `material.pdf`, donde `<programa>` sale del nombre del programa en la plantilla (`--probar` imprime la ruta exacta). No copia nada, sólo registra los módulos en la base; la app sirve los archivos con enlaces prefirmados de S3. Un programa nuevo sólo necesita su carpeta en S3 y su Excel. Sin `S3_CONTENIDO`, el mismo comando sin `--carpeta` lee de `almacen/contenido/`.
    Videos: MP4 H.264, 720p.
 
 ### Correo

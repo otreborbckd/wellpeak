@@ -35,7 +35,19 @@ export const config = {
 
   almacen: path.resolve(env.STORAGE_DIR || "./almacen"),
   dist: path.resolve(env.DIST_DIR || "./dist"),
+
+  // Videos y PDFs en S3 (s3://bucket/prefijo): el prefijo equivale a almacen/contenido. Vacío = disco local.
+  s3: leerS3(env.S3_CONTENIDO),
 };
+
+/** «s3://bucket/prefijo» → { bucket, prefijo: "prefijo/" }; vacío → null. */
+export function leerS3(url) {
+  if (!url) return null;
+  const m = /^s3:\/\/([^/]+)\/?(.*)$/.exec(url.trim());
+  if (!m) { console.error(`S3_CONTENIDO debe tener la forma s3://bucket/prefijo (recibido «${url}»).`); process.exit(1); }
+  const prefijo = m[2].replace(/^\/+|\/+$/g, "");
+  return { bucket: m[1], prefijo: prefijo ? prefijo + "/" : "", region: env.AWS_REGION || "us-east-1" };
+}
 
 /** Falla temprano si falta algo indispensable. */
 export function validarConfig() {

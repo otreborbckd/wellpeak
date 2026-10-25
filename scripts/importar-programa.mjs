@@ -1,11 +1,16 @@
 #!/usr/bin/env node
-// PULSE · importa un programa completo desde la plantilla PULSE_carga_programa.xlsx
-// y la carpeta de Drive descargada (Modulo_01/video.mp4, Modulo_01/material.pdf, ...).
+// PULSE · importa un programa completo desde la plantilla PULSE_carga_programa.xlsx.
 //
 // Uso:
-//   npm run importar -- --excel ./PULSE_carga_programa.xlsx --carpeta "./PULSE – Programa" [--probar] [--reemplazar]
-//   (usa la base de datos y la carpeta de archivos definidas en .env)
+//   npm run importar -- --excel ./PULSE_carga_programa.xlsx [--carpeta "./PULSE – Programa"] [--probar] [--reemplazar]
+//   (usa la base de datos y el almacén de contenido definidos en .env)
 //
+//   Sin --carpeta  Los archivos ya están en el almacén de contenido (S3_CONTENIDO en S3, o almacen/contenido):
+//                  programas/<programa>/modulo-<n>/video.mp4 y material.pdf, donde <programa> sale del nombre
+//                  del programa (Programa!B2, p. ej. «performance»). Sólo se registran en la base; no se copia nada.
+//   --carpeta      Carpeta con los archivos originales. Las rutas se leen de las columnas F (video) y G (PDF) de
+//                  la hoja Modulos; si están vacías se buscan por nombre («MODULO 1.1.mp4», «PDF 1.1 ….pdf») en
+//                  cualquier subcarpeta. Se copian a almacen/contenido con la estructura de arriba.
 //   --probar      Revisa la plantilla y los archivos sin cargar nada.
 //   --reemplazar  Si ya existe un programa con el mismo nombre y nadie ha respondido sus evaluaciones, lo reemplaza.
 import ExcelJS from "exceljs";
@@ -14,11 +19,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { pool, transaccion } from "../server/db.mjs";
 import { config } from "../server/config.mjs";
+import { listarContenido, origenContenido } from "../server/contenido.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) =>
   a.startsWith("--") ? [a.slice(2), all[i + 1] && !all[i + 1].startsWith("--") ? all[i + 1] : true] : []).filter((x) => x.length));
-if (!args.excel || !args.carpeta) {
-  console.error('Uso: node scripts/importar-programa.mjs --excel <archivo.xlsx> --carpeta <carpeta> [--probar] [--reemplazar]');
+if (!args.excel || args.carpeta === true) {
+  console.error('Uso: node scripts/importar-programa.mjs --excel <archivo.xlsx> [--carpeta <carpeta>] [--probar] [--reemplazar]');
   process.exit(1);
 }
 const PROBAR = !!args.probar;
@@ -44,10 +50,14 @@ const programa = {
 };
 if (!programa.nombre) { console.error("Falta el nombre del programa (Programa!B2)."); process.exit(1); }
 const PREF = slug(programa.nombre);
+const carpetaStorage = `programas/${PREF.toLowerCase()}`;
+const numero = (num) => String(num).padStart(2, "0");
 
-const normalizar = (t) => t.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[\s_-]+/g, "");
+// Busca los archivos por nombre, en cualquier subcarpeta: «MODULO 1.1.mp4» y «MODULO 1.1.pdf»
+// (también vale Modulo_1.1.mp4, modulo-1-1.pdf, etc.). Mayúsculas, espacios y guiones no importan.
+const normalizar = (t) => t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\s_-]+/g, "");
 const archivos = [];
-(function recorrer(dir) {
+if (args.carpeta) (function recorrer(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const ruta = path.join(dir, e.name);
     if (e.isDirectory()) recorrer(ruta); else archivos.push(ruta);
@@ -55,9 +65,37 @@ const archivos = [];
 })(args.carpeta);
 function buscar(num, ext) {
   const clave = normalizar(`modulo ${num}`);
-  const hallados = archivos.filter((f) => path.extname(f).toLowerCase() === ext && normalizar(path.basename(f, path.extname(f))) === clave);
+  const clavePdf = normalizar(`pdf ${num}`);
+  const hallados = archivos.filter((f) => {
+    if (path.extname(f).toLowerCase() !== ext) return false;
+    const n = normalizar(path.basename(f, path.extname(f)));
+    // «MODULO 1.1.mp4», «MODULO 6.3 (Cierre).mp4» o «PDF 2.1 Guia rapida….pdf»
+    return n === clave || n.startsWith(clave + "(") || (ext === ".pdf" && n.startsWith(clavePdf) && !/\d/.test(n[clavePdf.length] ?? ""));
+  });
   return hallados.length ? path.relative(args.carpeta, hallados[0]) : null;
 }
+// Columnas F y G: puede ser la ruta («MODULO_1/MODULO 1.1.mp4») o solo el nombre del archivo, que se busca
+// en cualquier subcarpeta. Si no aparece, se intenta por número de módulo; si tampoco, se deja para reportar el error.
+function resolver(celda, num, ext) {
+  const ruta = celda.replace(/\\/g, "/");
+  if (!ruta) return buscar(num, ext);
+  if (fs.existsSync(path.join(args.carpeta, ruta))) return ruta;
+  const nombre = normalizar(path.basename(ruta));
+  const hallado = archivos.find((f) => normalizar(path.basename(f)) === nombre);
+  if (hallado) return path.relative(args.carpeta, hallado);
+  const porNumero = buscar(num, ext);
+  if (porNumero) console.log(`Módulo ${num}: «${ruta}» no existe, se usa «${porNumero}»`);
+  return porNumero ?? ruta;
+}
+
+// Sin --carpeta: lo que ya está en el almacén de contenido, con los nombres que genera este mismo importador
+let enContenido = new Set();
+if (!args.carpeta) {
+  console.log(`Buscando archivos en ${origenContenido}${carpetaStorage}/`);
+  try { enContenido = new Set(await listarContenido(`${carpetaStorage}/`)); }
+  catch (e) { console.error(`No se pudo leer ${origenContenido}: ${e.message}`); process.exit(1); }
+}
+const enAlmacen = (ruta) => (enContenido.has(ruta) ? ruta : null);
 
 const modulos = [];
 hm.eachRow((row, n) => {
@@ -70,8 +108,8 @@ hm.eachRow((row, n) => {
     duracion_min: Number(texto(row.getCell(3))) || null,
     intro: texto(row.getCell(4)),
     pdf_nombre: texto(row.getCell(5)) || `Material · Módulo ${num}`,
-    video: buscar(num, ".mp4"),
-    pdf: buscar(num, ".pdf"),
+    video: args.carpeta ? resolver(texto(row.getCell(6)), num, ".mp4") : enAlmacen(`${carpetaStorage}/modulo-${numero(num)}/video.mp4`),
+    pdf: args.carpeta ? resolver(texto(row.getCell(7)), num, ".pdf") : enAlmacen(`${carpetaStorage}/modulo-${numero(num)}/material.pdf`),
   });
 });
 
@@ -102,9 +140,17 @@ for (const [codigo, lista] of preguntas) {
 }
 for (const m of modulos) {
   const codigo = `M${String(m.num).padStart(2, "0")}`;
-  if (!preguntas.get(codigo)?.length) errores.push(`Módulo ${m.num}: sin preguntas de evaluación (${codigo})`);
-  if (!m.video) errores.push(`Falta el video del módulo ${m.num} (se espera «MODULO ${m.num}.mp4»)`);
-  if (!m.pdf) errores.push(`Falta el PDF del módulo ${m.num} (se espera «MODULO ${m.num}.pdf»)`);
+  // Módulo «solo video» (p. ej. el cierre): sin PDF ni texto ni preguntas; el colaborador ve el video y lo marca como visto.
+  m.soloVideo = !m.pdf && !m.intro && !preguntas.get(codigo)?.length;
+  if (m.soloVideo) console.log(`Módulo ${m.num}: solo video (sin PDF ni evaluación)`);
+  else if (!preguntas.get(codigo)?.length) errores.push(`Módulo ${m.num}: sin preguntas de evaluación (${codigo})`);
+  for (const [tipo, ruta, ejemplo] of [["video", m.video, `MODULO ${m.num}.mp4`], ["PDF", m.pdf, `PDF ${m.num} ….pdf`]]) {
+    if (!ruta && tipo === "PDF" && m.soloVideo) continue;
+    if (!args.carpeta) {
+      if (!ruta) errores.push(`Falta el ${tipo} del módulo ${m.num}: ${origenContenido}${carpetaStorage}/modulo-${numero(m.num)}/${tipo === "video" ? "video.mp4" : "material.pdf"}`);
+    } else if (!ruta) errores.push(`Falta el ${tipo} del módulo ${m.num} (escribe su ruta en la hoja Modulos o nombra el archivo «${ejemplo}»)`);
+    else if (!fs.existsSync(path.join(args.carpeta, ruta))) errores.push(`Módulo ${m.num}: no existe el archivo «${ruta}» en ${args.carpeta}`);
+  }
 }
 
 console.log(`Programa: ${programa.nombre}`);
@@ -135,9 +181,10 @@ async function crearCuestionario(con, codigo, nombre, tipo, lista) {
   return id;
 }
 
-// Los archivos se copian al almacén de contenido (STORAGE_DIR/contenido); la base guarda sólo la ruta.
-const carpetaStorage = `programas/${PREF.toLowerCase()}`;
+// Con --carpeta los archivos se copian al almacén local (STORAGE_DIR/contenido); la base guarda sólo la ruta.
+// Sin --carpeta ya están en el almacén y sólo se registra la ruta.
 function subir(local, destino) {
+  if (!args.carpeta) return local;
   const origen = path.join(args.carpeta, local);
   const mb = (fs.statSync(origen).size / 1048576).toFixed(1);
   process.stdout.write(`  copiando ${local} (${mb} MB)… `);
@@ -165,26 +212,30 @@ try {
     await con.query("INSERT INTO programas (id, nombre, objetivo, base_cuestionario_id, estado) VALUES (?, ?, ?, ?, 'Borrador')",
       [progId, programa.nombre, programa.objetivo, baseId]);
 
+    // «orden» es un entero consecutivo (1, 2, 3…) aunque el número del módulo sea 1.1, 1.2, 1.3
     let posicion = 0;
     for (const m of modulos) {
       posicion += 1;
-      const n = String(m.num).padStart(2, "0");
+      const n = numero(m.num);
       console.log(`Módulo ${n} · ${m.titulo}`);
-      const evalId = await crearCuestionario(con, `${PREF}-M${n}`, `Evaluación · Módulo ${m.num}: ${m.titulo}`, "modulo", preguntas.get(`M${n}`));
+      const evalId = preguntas.get(`M${n}`)?.length
+        ? await crearCuestionario(con, `${PREF}-M${n}`, `Evaluación · Módulo ${m.num}: ${m.titulo}`, "modulo", preguntas.get(`M${n}`))
+        : null;
       const video_path = subir(m.video, `${carpetaStorage}/modulo-${n}/video.mp4`);
-      const pdf_path = subir(m.pdf, `${carpetaStorage}/modulo-${n}/material.pdf`);
+      const pdf_path = m.pdf ? subir(m.pdf, `${carpetaStorage}/modulo-${n}/material.pdf`) : null;
       await con.query(
         "INSERT INTO modulos (id, programa_id, orden, titulo, duracion_min, intro, video_path, pdf_path, pdf_nombre, evaluacion_id) VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [progId, posicion, m.titulo, m.duracion_min, m.intro, video_path, pdf_path, m.pdf_nombre, evalId]);
+        [progId, posicion, m.titulo, m.duracion_min, m.intro || null, video_path, pdf_path, pdf_path ? m.pdf_nombre : null, evalId]);
     }
   });
 } catch (e) {
   console.error(`\nNo se cargó nada a la base de datos: ${e.sqlMessage ?? e.message}`);
-  console.error(`(Si ya se copiaron archivos a ${path.join(config.almacen, "contenido", carpetaStorage)}, se sobrescriben al reintentar.)`);
+  if (args.carpeta) console.error(`(Si ya se copiaron archivos a ${path.join(config.almacen, "contenido", carpetaStorage)}, se sobrescriben al reintentar.)`);
   process.exit(1);
 } finally {
   await pool.end();
 }
 
 console.log(`\nListo: «${programa.nombre}» con ${modulos.length} módulos, en estado Borrador.`);
+if (args.carpeta && config.s3) console.log(`Sube ${path.join(config.almacen, "contenido", carpetaStorage)} a ${origenContenido}${carpetaStorage}/ (la app lee de S3).`);
 console.log("Siguiente paso: en la consola, revísalo, márcalo como Publicado y asígnalo a la empresa.");

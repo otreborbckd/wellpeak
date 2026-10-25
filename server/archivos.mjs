@@ -1,5 +1,6 @@
 // PULSE · archivos (reemplaza Supabase Storage). Se guardan en disco bajo STORAGE_DIR:
-//   almacen/contenido/  videos, PDFs y recursos (privado: se sirve con enlaces firmados de 1 hora)
+//   almacen/contenido/  videos, PDFs y recursos (privado: se sirve con enlaces firmados de 1 hora;
+//                       con S3_CONTENIDO se sirven desde S3 con enlaces prefirmados, ver contenido.mjs)
 //   almacen/marcas/     logotipos de empresas (público)
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -8,6 +9,7 @@ import express from "express";
 import { config } from "./config.mjs";
 import { requiereSesion } from "./auth.mjs";
 import { esStaff } from "./permisos.mjs";
+import { urlS3 } from "./contenido.mjs";
 
 const RUTA_OK = /^[\w .\-áéíóúñÁÉÍÓÚÑ()]+(\/[\w .\-áéíóúñÁÉÍÓÚÑ()]+)*$/;   // sin «..», sin rutas absolutas
 const TIPOS_LOGO = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", svg: "image/svg+xml" };
@@ -34,10 +36,15 @@ export function rutasArchivos(app) {
   fs.mkdirSync(path.join(config.almacen, "marcas"), { recursive: true });
 
   // Enlace firmado para un archivo privado (cualquier usuario con sesión, igual que antes)
-  app.get("/api/archivos/firmar", requiereSesion, (req, res) => {
+  app.get("/api/archivos/firmar", requiereSesion, async (req, res) => {
     const ruta = String(req.query.path ?? "");
     if (!resolver("contenido", ruta)) return res.status(400).json({ data: null, error: { message: "Ruta no válida." } });
     const dl = req.query.descargar ? nombreSeguro(req.query.descargar) : "";
+    // Con S3_CONTENIDO el navegador descarga directo de S3 con un enlace prefirmado
+    if (config.s3) {
+      try { return res.json({ data: { url: await urlS3(ruta, dl) }, error: null }); }
+      catch (e) { console.error("S3:", e.message); return res.status(502).json({ data: null, error: { message: "No se pudo firmar el archivo." } }); }
+    }
     const exp = Math.floor(Date.now() / 1000) + 3600;
     const qs = new URLSearchParams({ exp: String(exp), sig: firma(ruta, exp, dl) });
     if (dl) qs.set("dl", dl);
