@@ -1,5 +1,5 @@
 // Cursos que adquiere una empresa: a qué áreas se aplica cada uno, con qué módulos y cuándo se libera a cada área.
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type { Area, Empresa, EmpresaPrograma, Modulo, Programa, ProgramaArea, ProgramaModulo } from "../lib/tipos";
 
@@ -37,9 +37,15 @@ interface Props {
   aviso: (error: unknown, ok: string) => void;
 }
 
-export function CursosEmpresa({ empresa, areas, sinArea, programas, datos, recargar, aviso }: Props) {
+export function CursosEmpresa({ empresa, areas, sinArea, programas, datos: inicial, recargar, aviso }: Props) {
   const [nuevo, setNuevo] = useState("");
   const [trabajando, setTrabajando] = useState(false);
+  // Copia local: las casillas cambian al instante y se guardan en segundo plano, sin recargar toda la ficha.
+  const [datos, setDatos] = useState(inicial);
+  const [estado, setEstado] = useState<"" | "guardando" | "guardado" | "error">("");
+  const cola = useRef<Promise<unknown>>(Promise.resolve());
+  const pendientes = useRef(0);
+  useEffect(() => { if (!pendientes.current) setDatos(inicial); }, [inicial]);
   const adquiridos = datos.adquiridos.map((x) => programas.find((p) => p.id === x.programa_id)).filter(Boolean) as Programa[];
   const disponibles = programas.filter((p) => !adquiridos.some((a) => a.id === p.id));
 
@@ -47,11 +53,28 @@ export function CursosEmpresa({ empresa, areas, sinArea, programas, datos, recar
     setTrabajando(true);
     try { await fn(); } finally { setTrabajando(false); await recargar(); }
   }
-  /** Guarda los módulos y la liberación de un curso en un área (sin módulos, el curso deja de aplicarse al área). */
-  async function guardar(programaId: string, areaId: string, modulos: string[], liberado: boolean) {
-    const { error } = await api.rpc("asignar_programa_area", { p_empresa: empresa.id, p_programa: programaId, p_area: areaId, p_modulos: modulos, p_liberado: liberado });
-    aviso(error, "Guardado");
-    return !error;
+  /** Aplica el cambio en pantalla y lo guarda en orden (sin módulos, el curso deja de aplicarse al área). */
+  function guardar(programaId: string, areaId: string, modulos: string[], liberado: boolean, alTerminar?: () => Promise<unknown>) {
+    setDatos((d) => ({
+      ...d,
+      elegidos: [...d.elegidos.filter((x) => !(x.programa_id === programaId && x.area_id === areaId)),
+        ...modulos.map((modulo_id) => ({ empresa_id: empresa.id, programa_id: programaId, area_id: areaId, modulo_id }) as ProgramaModulo)],
+      asignadas: [...d.asignadas.filter((x) => !(x.programa_id === programaId && x.area_id === areaId)),
+        ...(modulos.length ? [{ empresa_id: empresa.id, programa_id: programaId, area_id: areaId, liberado } as ProgramaArea] : [])],
+    }));
+    pendientes.current++; setEstado("guardando");
+    cola.current = cola.current.then(async () => {
+      let error: unknown = null;
+      try {
+        ({ error } = await api.rpc("asignar_programa_area", { p_empresa: empresa.id, p_programa: programaId, p_area: areaId, p_modulos: modulos, p_liberado: liberado }));
+        if (!error && alTerminar) await alTerminar();
+      } catch (x) { error = x; }
+      if (error) aviso(error, "");
+      if (--pendientes.current === 0) {
+        setEstado(error ? "error" : "guardado");
+        setDatos(await cargarCursos(empresa.id)); // confirma con lo que quedó en la base
+      } else if (error) setEstado("error");
+    });
   }
   const adquirir = () => ocupado(async () => {
     const p = programas.find((x) => x.id === nuevo);
@@ -66,11 +89,11 @@ export function CursosEmpresa({ empresa, areas, sinArea, programas, datos, recar
     aviso(error, "Curso retirado");
     if (!error) await registrar(`Retiró el curso «${p.nombre}» de ${empresa.nombre}`);
   });
-
   return (
     <div className="card form">
       <div className="row" style={{ justifyContent: "space-between" }}>
-        <h2 style={{ margin: 0 }}>Cursos de la empresa</h2>
+        <h2 style={{ margin: 0 }}>Cursos de la empresa{estado && <span className="muted" style={{ fontSize: 12, fontWeight: 500, marginLeft: 10 }} aria-live="polite">
+          {estado === "guardando" ? "Guardando…" : estado === "guardado" ? "Cambios guardados" : "No se guardó el último cambio"}</span>}</h2>
         <div className="row">
           <select className="in" style={{ width: "auto" }} value={nuevo} onChange={(x) => setNuevo(x.target.value)} aria-label="Curso por agregar">
             <option value="">Agregar curso…</option>{disponibles.map((p) => <option key={p.id} value={p.id}>{p.nombre} ({p.estado})</option>)}</select>
@@ -82,10 +105,9 @@ export function CursosEmpresa({ empresa, areas, sinArea, programas, datos, recar
       {!adquiridos.length && <p className="muted">La empresa aún no tiene cursos.</p>}
       {adquiridos.map((p) => (
         <Curso key={p.id} programa={p} areas={areas} datos={datos} trabajando={trabajando}
-          guardar={(areaId, mods, lib) => ocupado(() => guardar(p.id, areaId, mods, lib))}
-          liberar={(area, mods, lib) => ocupado(async () => {
-            if (await guardar(p.id, area.id, mods, lib)) await registrar(`${lib ? "Liberó" : "Retiró"} «${p.nombre}» para ${area.nombre} (${empresa.nombre})`);
-          })}
+          guardar={(areaId, mods, lib) => guardar(p.id, areaId, mods, lib)}
+          liberar={(area, mods, lib) => guardar(p.id, area.id, mods, lib,
+            () => registrar(`${lib ? "Liberó" : "Retiró"} «${p.nombre}» para ${area.nombre} (${empresa.nombre})`))}
           retirar={() => retirar(p)} />
       ))}
     </div>
@@ -128,13 +150,13 @@ function Curso({ programa, areas, datos, trabajando, guardar, liberar, retirar }
           <thead>
             <tr><th>Módulo</th>{areas.map((a) => <th key={a.id} style={{ textAlign: "center", minWidth: 96 }}>{a.nombre}<div className="muted" style={{ fontWeight: 500, fontSize: 11 }}>{a.n} colab.</div></th>)}</tr>
             <tr><th className="muted" style={{ fontWeight: 500 }}>Todos los módulos</th>{areas.map((a) => { const n = elegidos(a.id).size; return (
-              <th key={a.id} style={{ textAlign: "center" }}><input type="checkbox" disabled={trabajando || !mods.length} checked={n > 0 && n === mods.length}
+              <th key={a.id} style={{ textAlign: "center" }}><input type="checkbox" disabled={!mods.length} checked={n > 0 && n === mods.length}
                 aria-label={`Todos los módulos para ${a.nombre}`} onChange={(x) => todos(a.id, x.target.checked)} /></th>); })}</tr>
           </thead>
           <tbody>
             {mods.map((m) => <tr key={m.id}>
               <td><b className="num">{m.orden}</b> · {m.titulo}{m.duracion_min ? <span className="muted" style={{ fontSize: 12 }}> · {m.duracion_min} min</span> : null}</td>
-              {areas.map((a) => <td key={a.id} style={{ textAlign: "center" }}><input type="checkbox" disabled={trabajando} checked={elegidos(a.id).has(m.id)}
+              {areas.map((a) => <td key={a.id} style={{ textAlign: "center" }}><input type="checkbox" checked={elegidos(a.id).has(m.id)}
                 aria-label={`Módulo ${m.orden} para ${a.nombre}`} onChange={(x) => marcar(a.id, m.id, x.target.checked)} /></td>)}
             </tr>)}
           </tbody>
@@ -142,7 +164,7 @@ function Curso({ programa, areas, datos, trabajando, guardar, liberar, retirar }
             <tr><td><b>Liberado</b><div className="muted" style={{ fontSize: 12 }}>El área ve el curso en su ruta</div></td>
               {areas.map((a) => { const s = elegidos(a.id), on = liberada(a.id); return (
                 <td key={a.id} style={{ textAlign: "center" }}>
-                  <span className="toggle"><input type="checkbox" disabled={trabajando || !s.size} checked={on} aria-label={`Liberar para ${a.nombre}`}
+                  <span className="toggle"><input type="checkbox" disabled={!s.size} checked={on} aria-label={`Liberar para ${a.nombre}`}
                     onChange={(x) => liberar(a, enOrden(s), x.target.checked)} /><span /></span>
                   <div className="muted num" style={{ fontSize: 11 }}>{s.size}/{mods.length} · {mods.filter((m) => s.has(m.id)).reduce((t, m) => t + (m.duracion_min ?? 0), 0)} min</div>
                 </td>); })}</tr>
