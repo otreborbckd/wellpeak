@@ -24,12 +24,17 @@ export interface Empresa {
   codigo: string;
   contacto: string | null;
   estado: string;
-  programa_id: string | null;
-  programa_liberado: boolean;
   mensaje_escuchamos: string | null;
 }
 
 export interface Area { id: string; empresa_id: string; nombre: string; responsable: string | null }
+
+/** Curso adquirido por la empresa */
+export interface EmpresaPrograma { empresa_id: string; programa_id: string; created_at: string }
+/** Curso aplicado a un área (el colaborador lo ve sólo si está liberado) */
+export interface ProgramaArea { empresa_id: string; programa_id: string; area_id: string; liberado: boolean }
+/** Módulo del curso elegido para un área */
+export interface ProgramaModulo { empresa_id: string; programa_id: string; area_id: string; modulo_id: string }
 
 export interface Cuestionario {
   id: string;

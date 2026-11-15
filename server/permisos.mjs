@@ -47,11 +47,40 @@ export async function esAnalistaDe(u, empresaId) {
   return r.length > 0;
 }
 
+// Cursos por área: el colaborador ve un módulo si la empresa adquirió el curso, lo liberó para su área
+// y eligió ese módulo para ella. Sin área no ve ningún curso.
+const ASIGNADOS = `SELECT m.programa_id, m.modulo_id FROM empresa_programa_modulos m
+  JOIN empresa_programa_areas a ON a.empresa_id = m.empresa_id AND a.programa_id = m.programa_id AND a.area_id = m.area_id
+  WHERE a.liberado = 1 AND m.empresa_id = ? AND m.area_id = ?`;
+/** ¿El módulo `col` está asignado y liberado para el área del colaborador? */
+export function moduloAsignado(u, col) {
+  if (!miEmpresa(u) || !u.area_id) return F;
+  return crudo(`${col} IN (SELECT x.modulo_id FROM (${ASIGNADOS}) x)`, [miEmpresa(u), u.area_id]);
+}
+/** ¿El colaborador tiene al menos un módulo asignado y liberado del programa `col`? */
+export function programaAsignado(u, col) {
+  if (!miEmpresa(u) || !u.area_id) return F;
+  return crudo(`${col} IN (SELECT x.programa_id FROM (${ASIGNADOS}) x)`, [miEmpresa(u), u.area_id]);
+}
+/** Staff de la empresa, o el colaborador sobre las filas de su propia área. */
+const staffOMiArea = (u) => (esStaff(u) ? staffDe(u, "empresa_id") : y(igual("empresa_id", miEmpresa(u)), igual("area_id", u.area_id)));
+
 const editarContenido = (u) => (puedeEditarContenido(u) ? T : F);
 const soloSuper = (u) => (esSuper(u) ? T : F);
 const empresaPropiaOStaff = (col) => (u) => o(igual(col, miEmpresa(u)), staffDe(u, col));
 
 const porEmpresaAnalista = { empresa_id: (u, lit) => analistaDe(u, lit) };
+
+/** ¿Puede abrir este archivo del contenido? El staff, todo; el colaborador, sólo los de sus módulos y recursos visibles. */
+export async function puedeVerContenido(u, ruta) {
+  if (esStaff(u)) return true;
+  const m = TABLAS.modulos.leer(u), r = TABLAS.recursos.leer(u);
+  const [f] = await pool.query(
+    `SELECT 1 AS ok FROM modulos WHERE (video_path = ? OR pdf_path = ?) AND ${m.sql}
+     UNION ALL SELECT 1 FROM recursos WHERE path = ? AND ${r.sql} LIMIT 1`,
+    [ruta, ruta, ...m.params, ruta, ...r.params]);
+  return f.length > 0;
+}
 
 // ---------- Tablas expuestas por /api/db ----------
 // cols: columnas existentes · leerCols: columnas legibles (por defecto todas) · escribibles: columnas que el cliente puede enviar
@@ -74,17 +103,18 @@ export const TABLAS = {
   programas: {
     cols: ["id", "nombre", "objetivo", "base_cuestionario_id", "estado", "created_at"],
     escribibles: () => ["nombre", "objetivo", "base_cuestionario_id", "estado"],
-    leer: () => T, insertar: editarContenido, actualizar: editarContenido, borrar: editarContenido,
+    leer: (u) => (esStaff(u) ? T : programaAsignado(u, "id")),
+    insertar: editarContenido, actualizar: editarContenido, borrar: editarContenido,
   },
   modulos: {
     cols: ["id", "programa_id", "orden", "titulo", "duracion_min", "intro", "video_path", "pdf_path", "pdf_nombre", "evaluacion_id"],
     escribibles: () => ["programa_id", "orden", "titulo", "duracion_min", "intro", "video_path", "pdf_path", "pdf_nombre", "evaluacion_id"],
-    leer: () => T, insertar: editarContenido, actualizar: editarContenido, borrar: editarContenido,
+    leer: (u) => (esStaff(u) ? T : moduloAsignado(u, "id")),
+    insertar: editarContenido, actualizar: editarContenido, borrar: editarContenido,
   },
   empresas: {
-    cols: ["id", "nombre", "sigla", "color", "logo_url", "codigo", "contacto", "estado", "programa_id", "programa_liberado", "mensaje_escuchamos", "created_at"],
-    escribibles: () => ["nombre", "sigla", "color", "logo_url", "codigo", "contacto", "estado", "programa_id", "programa_liberado", "mensaje_escuchamos"],
-    bool: ["programa_liberado"],
+    cols: ["id", "nombre", "sigla", "color", "logo_url", "codigo", "contacto", "estado", "mensaje_escuchamos", "created_at"],
+    escribibles: () => ["nombre", "sigla", "color", "logo_url", "codigo", "contacto", "estado", "mensaje_escuchamos"],
     leer: empresaPropiaOStaff("id"),
     insertar: soloSuper,
     actualizar: (u) => analistaDe(u, "id"),
@@ -97,6 +127,27 @@ export const TABLAS = {
     insertar: () => T, porFila: porEmpresaAnalista,
     actualizar: (u) => analistaDe(u, "empresa_id"),
     borrar: (u) => analistaDe(u, "empresa_id"),
+  },
+  empresa_programas: {   // cursos adquiridos; retirarlo borra sus áreas y módulos asignados
+    cols: ["empresa_id", "programa_id", "created_at"],
+    escribibles: () => ["empresa_id", "programa_id"],
+    leer: empresaPropiaOStaff("empresa_id"),
+    insertar: () => T, porFila: porEmpresaAnalista,
+    actualizar: () => null,
+    borrar: (u) => analistaDe(u, "empresa_id"),
+  },
+  empresa_programa_areas: {   // sólo lectura: se escribe con asignar_programa_area
+    cols: ["empresa_id", "programa_id", "area_id", "liberado"],
+    escribibles: () => [],
+    bool: ["liberado"],
+    leer: staffOMiArea,
+    insertar: () => null, actualizar: () => null, borrar: () => null,
+  },
+  empresa_programa_modulos: {   // sólo lectura: se escribe con asignar_programa_area
+    cols: ["empresa_id", "programa_id", "area_id", "modulo_id"],
+    escribibles: () => [],
+    leer: staffOMiArea,
+    insertar: () => null, actualizar: () => null, borrar: () => null,
   },
   empresa_diagnostico: {
     cols: ["empresa_id", "cuestionario_id", "orden"],

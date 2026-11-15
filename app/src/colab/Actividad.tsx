@@ -155,7 +155,7 @@ export function Resultado() {
       <div className="a-card a-stack" style={{ textAlign: "center" }}><div className="a-eyebrow">¡Gracias!</div>
         <b style={{ fontSize: 18 }}>{ruta.diagnosticoCompleto ? "Completaste tu diagnóstico de clima" : "Guardamos esta parte del diagnóstico"}</b>
         <p className="a-sub">{ruta.diagnosticoCompleto ? "Tus respuestas se suman a las de tu área de forma confidencial." : "Te falta poco: continúa con la siguiente parte."}</p></div>
-      {ruta.diagnosticoCompleto && datos.empresa.programa_liberado && (
+      {ruta.diagnosticoCompleto && datos.programas.length > 0 && (
         <div className="a-card a-stack"><div className="a-eyebrow">Lo que escuchamos</div><p style={{ margin: 0, fontSize: 15, lineHeight: 1.55 }}>{datos.empresa.mensaje_escuchamos || MENSAJE_ESCUCHAMOS_DEFAULT}</p></div>
       )}
       {ruta.diagnosticoCompleto && <button className="a-btn sec" onClick={() => nav("/reporte")}>Ver mi reporte personal</button>}
@@ -183,16 +183,17 @@ export function ModuloPantalla() {
   const [video, setVideo] = useState<string | null>(null);
   const m = datos?.modulos.find((x) => x.id === id);
   useEffect(() => { if (m?.video_path) urlArchivo(m.video_path).then(setVideo); }, [m?.video_path]);
-  if (!datos || !m || !datos.programa) return <Cargando />;
+  const programa = datos?.programas.find((p) => p.id === m?.programa_id);
+  if (!datos || !m || !programa) return <Cargando />;
   const paso = construirRuta(datos).pasos.find((p) => p.moduloId === m.id);
   const hecho = !!paso?.hecho, bloqueado = paso?.estado === "bloqueado";
   const evaluacion = m.evaluacion_id ? datos.cuestionarios.get(m.evaluacion_id) : null;
   async function sinEvaluacion() { await api.rpc("completar_modulo", { p_modulo: m!.id }); await recargar(); nav("/"); }
   return (
-    <Pantalla head={<AppHead atras titulo={datos.programa.nombre} empresa={datos.empresa} />}>
+    <Pantalla head={<AppHead atras titulo={programa.nombre} empresa={datos.empresa} />}>
       <div className="a-stack">
         <div style={{ textAlign: "center", paddingTop: 4 }}>
-          <div className="a-eyebrow">{datos.programa.nombre}{m.duracion_min ? ` · ${m.duracion_min} min` : ""}</div>
+          <div className="a-eyebrow">{programa.nombre}{m.duracion_min ? ` · ${m.duracion_min} min` : ""}</div>
           <div style={{ font: "600 30px/1.1 var(--fd)", marginTop: 8 }}>Módulo {m.orden}</div>
           <div style={{ font: "600 20px/1.3 var(--fd)", color: "var(--a-gold)", marginTop: 4 }}>“{m.titulo}”</div>
           {hecho && <div style={{ marginTop: 8 }}><span className="chip" aria-pressed="true">✓ Completado</span></div>}

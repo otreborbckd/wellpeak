@@ -56,7 +56,7 @@ Requisitos: **Node.js 20.6 o superior** y **MySQL 8.0.16 o superior** corriendo 
    npm run importar -- --excel ./PULSE_carga_programa.xlsx --carpeta "./PULSE – Programa" --probar
    npm run importar -- --excel ./PULSE_carga_programa.xlsx --carpeta "./PULSE – Programa"
    ```
-   `--probar` revisa plantilla y archivos sin cargar nada. El importador copia videos y PDFs a `almacen/contenido/`. Después, en la consola: *Programas* › Publicado, y en *Empresas* › asignar programa y «Liberar».
+   `--probar` revisa plantilla y archivos sin cargar nada. El importador copia videos y PDFs a `almacen/contenido/`. Después, en la consola: *Programas* › Publicado, y en *Empresas* › *Cursos de la empresa*: agrega el curso, marca qué módulos lleva cada área y libéralo área por área. Un colaborador sólo ve los módulos elegidos para su área, y sólo si el curso está liberado para ella (sin área asignada no ve ningún curso).
 
    **Con S3** (`S3_CONTENIDO=s3://bucket/prefijo` en `.env`): sube a ese prefijo la carpeta `almacen/contenido/programas/<programa>/` tal como la genera el importador (por ejemplo `aws s3 sync almacen/contenido s3://bucket/prefijo`) e importa **sin** `--carpeta`:
    ```bash

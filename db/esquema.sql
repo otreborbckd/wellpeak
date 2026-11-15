@@ -84,8 +84,8 @@ CREATE TABLE IF NOT EXISTS empresas (
   codigo             VARCHAR(60)  NOT NULL UNIQUE,    -- código de registro para colaboradores
   contacto           VARCHAR(255),
   estado             VARCHAR(100) NOT NULL DEFAULT 'Diagnóstico por iniciar',
-  programa_id        CHAR(36),
-  programa_liberado  TINYINT(1)   NOT NULL DEFAULT 0,
+  programa_id        CHAR(36),                         -- obsoleto: los cursos se asignan en empresa_programas
+  programa_liberado  TINYINT(1)   NOT NULL DEFAULT 0, -- obsoleto: la liberación es por área (empresa_programa_areas)
   mensaje_escuchamos TEXT,                             -- «Lo que escuchamos», al cerrar el diagnóstico
   created_at         DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   FOREIGN KEY (programa_id) REFERENCES programas(id) ON DELETE SET NULL
@@ -98,6 +98,39 @@ CREATE TABLE IF NOT EXISTS areas (
   responsable  VARCHAR(255),
   UNIQUE KEY (empresa_id, nombre),
   FOREIGN KEY (empresa_id) REFERENCES empresas(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Cursos que adquiere la empresa. Cada curso se aplica (y se libera) por área, con los módulos que elija la empresa.
+CREATE TABLE IF NOT EXISTS empresa_programas (
+  empresa_id  CHAR(36)    NOT NULL,
+  programa_id CHAR(36)    NOT NULL,
+  created_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (empresa_id, programa_id),
+  FOREIGN KEY (empresa_id)  REFERENCES empresas(id)  ON DELETE CASCADE,
+  FOREIGN KEY (programa_id) REFERENCES programas(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Áreas a las que se aplica un curso adquirido; el colaborador lo ve sólo si su área está liberada
+CREATE TABLE IF NOT EXISTS empresa_programa_areas (
+  empresa_id  CHAR(36)    NOT NULL,
+  programa_id CHAR(36)    NOT NULL,
+  area_id     CHAR(36)    NOT NULL,
+  liberado    TINYINT(1)  NOT NULL DEFAULT 0,
+  PRIMARY KEY (empresa_id, programa_id, area_id),
+  FOREIGN KEY (empresa_id, programa_id) REFERENCES empresa_programas(empresa_id, programa_id) ON DELETE CASCADE,
+  FOREIGN KEY (area_id) REFERENCES areas(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Módulos del curso que lleva cada área
+CREATE TABLE IF NOT EXISTS empresa_programa_modulos (
+  empresa_id  CHAR(36) NOT NULL,
+  programa_id CHAR(36) NOT NULL,
+  area_id     CHAR(36) NOT NULL,
+  modulo_id   CHAR(36) NOT NULL,
+  PRIMARY KEY (empresa_id, programa_id, area_id, modulo_id),
+  KEY (modulo_id),
+  FOREIGN KEY (empresa_id, programa_id, area_id) REFERENCES empresa_programa_areas(empresa_id, programa_id, area_id) ON DELETE CASCADE,
+  FOREIGN KEY (modulo_id) REFERENCES modulos(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS empresa_diagnostico (
@@ -212,3 +245,15 @@ CREATE TABLE IF NOT EXISTS bitacora (
   created_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   FOREIGN KEY (perfil_id) REFERENCES perfiles(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ---------- Migración: curso único por empresa → cursos por área ----------
+-- Las empresas que tenían empresas.programa_id pasan a tener ese curso en todas sus áreas, con todos los módulos
+-- y liberado igual que antes. Después se vacían las columnas viejas, así que volver a ejecutarlo no hace nada.
+INSERT IGNORE INTO empresa_programas (empresa_id, programa_id)
+  SELECT id, programa_id FROM empresas WHERE programa_id IS NOT NULL;
+INSERT IGNORE INTO empresa_programa_areas (empresa_id, programa_id, area_id, liberado)
+  SELECT e.id, e.programa_id, a.id, e.programa_liberado FROM empresas e JOIN areas a ON a.empresa_id = e.id WHERE e.programa_id IS NOT NULL;
+INSERT IGNORE INTO empresa_programa_modulos (empresa_id, programa_id, area_id, modulo_id)
+  SELECT e.id, e.programa_id, a.id, m.id FROM empresas e JOIN areas a ON a.empresa_id = e.id JOIN modulos m ON m.programa_id = e.programa_id
+   WHERE e.programa_id IS NOT NULL;
+UPDATE empresas SET programa_id = NULL, programa_liberado = 0 WHERE programa_id IS NOT NULL;

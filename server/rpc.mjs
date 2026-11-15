@@ -1,6 +1,6 @@
 // PULSE · POST /api/rpc/:funcion — lógica de negocio (antes funciones SQL de Supabase)
 import { pool, transaccion, ErrorNegocio, mensajeDeError } from "./db.mjs";
-import { esStaff, puedeEditarContenido, esAnalistaDe } from "./permisos.mjs";
+import { esStaff, puedeEditarContenido, esAnalistaDe, moduloAsignado } from "./permisos.mjs";
 import { calcularResultados, calcularComentarios, UMBRAL_CONFIDENCIALIDAD } from "./agregados.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -54,6 +54,9 @@ async function enviar_respuestas({ p_cuestionario, p_valores, p_modulo = null, p
     if (p_modulo) {
       const [m] = await con.query("SELECT 1 FROM modulos WHERE id = ? AND evaluacion_id = ?", [p_modulo, p_cuestionario]);
       if (!m.length) throw new ErrorNegocio("La evaluación no corresponde al módulo");
+      const asignado = moduloAsignado(u, "id");
+      const [ok] = await con.query(`SELECT 1 FROM modulos WHERE id = ? AND ${asignado.sql}`, [p_modulo, ...asignado.params]);
+      if (!ok.length) throw new ErrorNegocio("Este módulo no está asignado a tu área", 403);
     }
 
     await con.query(
@@ -72,8 +75,9 @@ async function enviar_respuestas({ p_cuestionario, p_valores, p_modulo = null, p
 // Módulos sin evaluación se marcan como vistos
 async function completar_modulo({ p_modulo }, u) {
   uuid(p_modulo, "Módulo");
-  const [[m]] = await pool.query("SELECT evaluacion_id FROM modulos WHERE id = ?", [p_modulo]);
-  if (!m) throw new ErrorNegocio("Módulo no encontrado");
+  const asignado = moduloAsignado(u, "id");
+  const [[m]] = await pool.query(`SELECT evaluacion_id FROM modulos WHERE id = ? AND ${asignado.sql}`, [p_modulo, ...asignado.params]);
+  if (!m) throw new ErrorNegocio("Este módulo no está asignado a tu área", 403);
   if (m.evaluacion_id) throw new ErrorNegocio("Este módulo se completa al enviar su evaluación");
   await pool.query("INSERT IGNORE INTO avance (perfil_id, modulo_id) VALUES (?, ?)", [u.id, p_modulo]);
   return null;
@@ -101,6 +105,39 @@ async function registrar({ p_accion }, u) {
   if (!esStaff(u)) return null;
   await pool.query("INSERT INTO bitacora (perfil_id, accion) VALUES (?, ?)", [u.id, String(p_accion ?? "").slice(0, 500)]);
   return null;
+}
+
+// Aplica un curso adquirido a un área con los módulos elegidos y su liberación.
+// Sin módulos, el curso deja de aplicarse a esa área. El avance de los colaboradores no se borra.
+async function asignar_programa_area({ p_empresa, p_programa, p_area, p_modulos, p_liberado = false }, u) {
+  uuid(p_empresa, "Empresa"); uuid(p_programa, "Programa"); uuid(p_area, "Área");
+  if (!Array.isArray(p_modulos) || p_modulos.length > 500) throw new ErrorNegocio("Módulos no válidos");
+  const modulos = [...new Set(p_modulos.map((m) => uuid(m, "Módulo")))];
+  if (!(await esAnalistaDe(u, p_empresa))) throw new ErrorNegocio("Sin acceso a esta empresa", 403);
+
+  return transaccion(async (con) => {
+    const [ep] = await con.query("SELECT 1 FROM empresa_programas WHERE empresa_id = ? AND programa_id = ?", [p_empresa, p_programa]);
+    if (!ep.length) throw new ErrorNegocio("La empresa no ha adquirido este curso");
+    const [ar] = await con.query("SELECT 1 FROM areas WHERE id = ? AND empresa_id = ?", [p_area, p_empresa]);
+    if (!ar.length) throw new ErrorNegocio("El área no pertenece a la empresa");
+    const clave = [p_empresa, p_programa, p_area];
+    if (!modulos.length) {
+      await con.query("DELETE FROM empresa_programa_areas WHERE empresa_id = ? AND programa_id = ? AND area_id = ?", clave);
+      return null;
+    }
+    const marcas = modulos.map(() => "?").join(",");
+    const [delCurso] = await con.query(`SELECT id FROM modulos WHERE programa_id = ? AND id IN (${marcas})`, [p_programa, ...modulos]);
+    if (delCurso.length !== modulos.length) throw new ErrorNegocio("Hay módulos que no pertenecen a este curso");
+
+    await con.query(
+      `INSERT INTO empresa_programa_areas (empresa_id, programa_id, area_id, liberado) VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE liberado = VALUES(liberado)`, [...clave, p_liberado ? 1 : 0]);
+    await con.query(`DELETE FROM empresa_programa_modulos WHERE empresa_id = ? AND programa_id = ? AND area_id = ? AND modulo_id NOT IN (${marcas})`,
+      [...clave, ...modulos]);
+    await con.query(`INSERT IGNORE INTO empresa_programa_modulos (empresa_id, programa_id, area_id, modulo_id) VALUES ${modulos.map(() => "(?, ?, ?, ?)").join(", ")}`,
+      modulos.flatMap((m) => [...clave, m]));
+    return null;
+  });
 }
 
 async function datosDiagnostico(empresaId) {
@@ -145,7 +182,7 @@ const umbral_confidencialidad = async () => UMBRAL_CONFIDENCIALIDAD;
 
 const FUNCIONES = {
   aceptar_aviso, enviar_respuestas, completar_modulo, resultado_evaluacion,
-  reactivos_completos, registrar, resultados_empresa, comentarios_empresa, umbral_confidencialidad,
+  reactivos_completos, registrar, asignar_programa_area, resultados_empresa, comentarios_empresa, umbral_confidencialidad,
 };
 const PUBLICAS = { empresa_por_codigo };
 

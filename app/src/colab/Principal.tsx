@@ -37,6 +37,7 @@ export function Inicio() {
     return p.fase;
   };
   const modulo = s?.tipo === "modulo" ? datos.modulos.find((m) => m.id === s.moduloId) : null;
+  const programa = datos.programas.find((p) => p.id === modulo?.programa_id);
   return (
     <Pantalla tabs head={<AppHead empresa={empresa} nombre={`${perfil.nombre ?? ""} ${perfil.apellido ?? ""}`} />}>
       <div className="a-stack">
@@ -50,9 +51,9 @@ export function Inicio() {
         {!esInstalada() && (
           <Link to="/instalar" className="banner-inst" style={{ textDecoration: "none" }}>{Icono.celular}<span><b>Agrega PULSE a tu pantalla de inicio</b> para entrar como una app.</span></Link>
         )}
-        {modulo && datos.programa ? (
+        {modulo && programa ? (
           <div className="a-card a-stack" style={{ textAlign: "center" }}>
-            <div className="a-eyebrow">{datos.programa.nombre}</div>
+            <div className="a-eyebrow">{programa.nombre}</div>
             <div style={{ font: "600 30px/1.1 var(--fd)" }}>Módulo {modulo.orden}</div>
             <div style={{ font: "600 20px/1.3 var(--fd)", color: "var(--a-gold)" }}>“{modulo.titulo}”</div>
             <button className="a-btn" onClick={() => ir(s)}>Continuar</button>

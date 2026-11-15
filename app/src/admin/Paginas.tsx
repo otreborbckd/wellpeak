@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import { api, mensajeError } from "../lib/api";
 import { useSesion } from "../lib/sesion";
 import { indice100 } from "../lib/ruta";
-import { DIMENSIONES, TIPOS_CUESTIONARIO, type Area, type Cuestionario, type Empresa, type Evento, type Modulo, type Perfil, type Programa, type Reactivo, type Rol, type Valores } from "../lib/tipos";
+import { DIMENSIONES, TIPOS_CUESTIONARIO, type Area, type Cuestionario, type Empresa, type Evento, type Modulo, type Perfil, type Programa, type ProgramaArea, type Reactivo, type Rol, type Valores } from "../lib/tipos";
 import { OrgBadge } from "../ui/comun";
 import { Aviso, Encabezado, ROLES, descargarCSV } from "./Consola";
+import { CursosEmpresa, cargarCursos, type DatosCursos } from "./CursosEmpresa";
 
 function useEmpresas() {
   const [lista, setLista] = useState<Empresa[]>([]);
@@ -25,19 +26,31 @@ export function Tablero() {
   const { lista } = useEmpresas();
   const [res, setRes] = useState<Record<string, Res | null>>({});
   const [bit, setBit] = useState<{ accion: string; created_at: string }[]>([]);
+  const [cursos, setCursos] = useState<{ asignadas: ProgramaArea[]; adquiridos: { empresa_id: string }[]; areas: { empresa_id: string }[] }>({ asignadas: [], adquiridos: [], areas: [] });
   useEffect(() => {
     if (!perfil || perfil.rol === "editor") return;
     lista.forEach((e) => api.rpc("resultados_empresa", { p_empresa: e.id }).then(({ data }) => setRes((r) => ({ ...r, [e.id]: (data as Res) ?? null }))));
   }, [lista, perfil]);
   useEffect(() => { api.from("bitacora").select("accion,created_at").order("created_at", { ascending: false }).limit(8).then(({ data }) => setBit(data ?? [])); }, []);
+  useEffect(() => {
+    Promise.all([api.from("empresa_programa_areas").select("*"), api.from("empresa_programas").select("empresa_id"), api.from("areas").select("empresa_id")])
+      .then(([pa, ep, a]) => setCursos({ asignadas: (pa.data as ProgramaArea[]) ?? [], adquiridos: ep.data ?? [], areas: a.data ?? [] }));
+  }, [lista]);
+  /** Áreas con algún curso liberado, sobre el total de áreas de la empresa */
+  const programa = (empresaId: string) => {
+    if (!cursos.adquiridos.some((x) => x.empresa_id === empresaId)) return { liberadas: 0, texto: "Sin curso" };
+    const liberadas = new Set(cursos.asignadas.filter((x) => x.empresa_id === empresaId && x.liberado).map((x) => x.area_id)).size;
+    const total = cursos.areas.filter((x) => x.empresa_id === empresaId).length;
+    return { liberadas, texto: liberadas ? `Liberado en ${liberadas}/${total} áreas` : "No liberado" };
+  };
   return <>
     <Encabezado titulo="Tablero" desc="Estado de PULSE en las empresas cliente." />
     <div className="tbl-wrap"><table><thead><tr><th>Empresa</th><th>Etapa</th><th className="r">Colaboradores</th><th>Participación en diagnóstico</th><th className="r">Índice de clima</th><th>Programa</th></tr></thead><tbody>
-      {lista.map((e) => { const r = res[e.id]; const part = r && r.colaboradores ? Math.round((r.completos / r.colaboradores) * 100) : 0; return (
-        <tr key={e.id}><td><div className="who"><OrgBadge empresa={e} size={30} /><div><b>{e.nombre}</b><span>{e.codigo}</span></div></div></td><td>{pill(e.estado, e.programa_liberado ? "good" : "warn")}</td>
+      {lista.map((e) => { const r = res[e.id]; const part = r && r.colaboradores ? Math.round((r.completos / r.colaboradores) * 100) : 0; const prog = programa(e.id); return (
+        <tr key={e.id}><td><div className="who"><OrgBadge empresa={e} size={30} /><div><b>{e.nombre}</b><span>{e.codigo}</span></div></div></td><td>{pill(e.estado, prog.liberadas ? "good" : "warn")}</td>
           <td className="r num">{r?.colaboradores ?? "—"}</td>
           <td style={{ minWidth: 160 }}>{r ? <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}><div className="bar" style={{ flex: 1 }}><i style={{ width: `${part}%` }} /></div><span className="num">{part}%</span></div> : "—"}</td>
-          <td className="r num">{r?.indice ?? "—"}</td><td>{e.programa_liberado ? pill("Liberado", "good") : pill("No liberado")}</td></tr>); })}
+          <td className="r num">{r?.indice ?? "—"}</td><td>{pill(prog.texto, prog.liberadas ? "good" : "")}</td></tr>); })}
       {!lista.length && <tr><td colSpan={6} className="muted">Aún no hay empresas.</td></tr>}
     </tbody></table></div>
     <div className="card" style={{ marginTop: 16 }}><h2>Actividad reciente</h2><ul className="log">{bit.map((b, i) => <li key={i}><time>{new Date(b.created_at).toLocaleString("es-MX", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</time><span>{b.accion}</span></li>)}</ul></div>
@@ -57,27 +70,29 @@ export function Empresas() {
   const [eventoQs, setEventoQs] = useState<Cuestionario[]>([]);
   const [diag, setDiag] = useState<string[]>([]);
   const [programas, setProgramas] = useState<Programa[]>([]);
-  const [modulos, setModulos] = useState<Modulo[]>([]);
+  const [cursos, setCursos] = useState<DatosCursos>({ adquiridos: [], asignadas: [], elegidos: [], modulos: [] });
+  const [sinArea, setSinArea] = useState(0);
   const [eventos, setEventos] = useState<Evento[]>([]);
 
   const cargarDetalle = useCallback(async () => {
     if (!e) return;
-    const [a, p, q, d, pr, ev] = await Promise.all([
+    const [a, p, q, d, pr, ev, cu] = await Promise.all([
       api.from("areas").select("*").eq("empresa_id", e.id).order("nombre"),
       api.from("perfiles").select("area_id").eq("empresa_id", e.id).eq("rol", "colaborador"),
       api.from("cuestionarios").select("*").in("tipo", ["clima", "evento"]).order("nombre"),
       api.from("empresa_diagnostico").select("cuestionario_id").eq("empresa_id", e.id).order("orden"),
       api.from("programas").select("*").order("nombre"),
       api.from("eventos").select("*").eq("empresa_id", e.id).order("fecha"),
+      cargarCursos(e.id),
     ]);
-    const cuenta = new Map<string, number>(); ((p.data ?? []) as { area_id: string }[]).forEach((x) => cuenta.set(x.area_id, (cuenta.get(x.area_id) ?? 0) + 1));
+    const cuenta = new Map<string | null, number>(); ((p.data ?? []) as { area_id: string | null }[]).forEach((x) => cuenta.set(x.area_id, (cuenta.get(x.area_id) ?? 0) + 1));
     setAreas(((a.data ?? []) as Area[]).map((x) => ({ ...x, n: cuenta.get(x.id) ?? 0 })));
+    setSinArea(cuenta.get(null) ?? 0); setCursos(cu);
     const qs = (q.data ?? []) as Cuestionario[];
     setClimas(qs.filter((x) => x.tipo === "clima")); setEventoQs(qs.filter((x) => x.tipo === "evento"));
     setDiag(((d.data ?? []) as { cuestionario_id: string }[]).map((x) => x.cuestionario_id));
     setProgramas((pr.data as Programa[]) ?? []); setEventos((ev.data as Evento[]) ?? []);
-    if (e.programa_id) { const { data } = await api.from("modulos").select("*").eq("programa_id", e.programa_id).order("orden"); setModulos((data as Modulo[]) ?? []); } else setModulos([]);
-  }, [e?.id, e?.programa_id]);
+  }, [e?.id]);
   useEffect(() => { cargarDetalle(); }, [cargarDetalle]);
 
   const aviso = (error: unknown, ok: string) => setMsg(error ? { t: mensajeError(error), k: "error" } : { t: ok });
@@ -171,16 +186,13 @@ export function Empresas() {
               {climas.map((q) => <label key={q.id} className="row" style={{ gap: 8, margin: "6px 0", flexWrap: "nowrap" }}>
                 <input type="checkbox" checked={diag.includes(q.id)} onChange={(x) => toggleDiag(q.id, x.target.checked)} /> <span>{q.nombre}</span></label>)}
             </div>
-            <div className="card form"><h2>Programa de desarrollo</h2>
-              <label className="f">Programa asignado<select className="in" value={e.programa_id ?? ""} onChange={(x) => campo("programa_id", x.target.value || null)}>
-                <option value="">Sin programa</option>{programas.map((p) => <option key={p.id} value={p.id}>{p.nombre} ({p.estado})</option>)}</select></label>
-              <label className="row" style={{ gap: 10, flexWrap: "nowrap" }}><span className="toggle"><input type="checkbox" checked={e.programa_liberado} disabled={!e.programa_id}
-                onChange={async (x) => { await campo("programa_liberado", x.target.checked); await registrar(`${x.target.checked ? "Liberó" : "Retiró"} el programa de ${e.nombre}`); }} /><span /></span>
-                <span>Liberar programa a colaboradores<span className="muted" style={{ display: "block", fontSize: 12 }}>Aparecen el punto de partida y los módulos en su ruta</span></span></label>
-              <label className="f">Mensaje «Lo que escuchamos» <small>Se muestra al terminar el diagnóstico</small>
+            <div className="card form"><h2>Lo que escuchamos</h2>
+              <label className="f">Mensaje <small>Se muestra al terminar el diagnóstico, cuando el área ya tiene un curso liberado</small>
                 <textarea className="in" defaultValue={e.mensaje_escuchamos ?? ""} onBlur={(x) => campo("mensaje_escuchamos", x.target.value || null)} /></label>
             </div>
           </div>
+
+          <CursosEmpresa empresa={e} areas={areas} sinArea={sinArea} programas={programas} datos={cursos} recargar={cargarDetalle} aviso={aviso} />
 
           <div className="card"><h2>Eventos presenciales</h2>
             <ul className="log">{eventos.map((x) => <li key={x.id}><time>{x.fecha ?? "Sin fecha"}</time><span><b>{x.nombre}</b> · {x.lugar}</span></li>)}{!eventos.length && <li className="muted">Sin eventos</li>}</ul>
@@ -189,7 +201,10 @@ export function Empresas() {
               <label className="f">Fecha<input className="in" name="fecha" type="date" /></label>
               <label className="f">Lugar<input className="in" name="lugar" /></label>
               <label className="f">Evaluación<select className="in" name="qid"><option value="">Sin evaluación</option>{eventoQs.map((q) => <option key={q.id} value={q.id}>{q.nombre}</option>)}</select></label>
-              <label className="f">Aparece después de<select className="in" name="despues"><option value="">—</option>{modulos.map((m) => <option key={m.id} value={m.id}>Módulo {m.orden} · {m.titulo}</option>)}</select></label>
+              <label className="f">Aparece después de <small>Sólo lo ven las áreas que llevan ese módulo</small><select className="in" name="despues"><option value="">—</option>
+                {cursos.adquiridos.map((c) => { const p = programas.find((x) => x.id === c.programa_id); return (
+                  <optgroup key={c.programa_id} label={p?.nombre ?? "Curso"}>{cursos.modulos.filter((m) => m.programa_id === c.programa_id).map((m) => <option key={m.id} value={m.id}>Módulo {m.orden} · {m.titulo}</option>)}</optgroup>); })}
+              </select></label>
               <div><button className="btn" type="submit">Agregar evento</button></div>
             </form>
           </div>

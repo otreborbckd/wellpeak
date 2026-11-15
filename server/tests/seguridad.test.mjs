@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { pool } from "../db.mjs";
 import { manejarDb } from "../datos.mjs";
 import { manejarRpc } from "../rpc.mjs";
-import { analistaDe, staffDe, literalUuid, T, F, TABLAS } from "../permisos.mjs";
+import { analistaDe, staffDe, literalUuid, T, F, TABLAS, puedeVerContenido } from "../permisos.mjs";
 
 const E1 = "00000000-0000-4000-a000-0000000000e1";
 const OTRO = "99999999-0000-4000-a000-000000000009";
@@ -256,4 +256,91 @@ test("resultados y comentarios: sólo superadmin o consultor asignado", async ()
 
 test("funciones desconocidas o heredadas de Object no se ejecutan", async () => {
   for (const fn of ["toString", "constructor", "__proto__", "nada"]) assert.equal((await rpc(admin, fn, {})).codigo, 404);
+});
+
+// ---------- Cursos por área ----------
+const AREA = "aaaaaaaa-0000-4000-a000-00000000000a";
+const MOD = "00000000-0000-4000-a000-0000000000d1";
+const PROG = "00000000-0000-4000-a000-0000000000f1";
+const colabArea = { ...colab, area_id: AREA };
+
+test("cursos: el colaborador sólo lee los módulos y programas liberados para su área; el staff todos", async () => {
+  for (const tabla of ["modulos", "programas"]) {
+    reiniciar();
+    await db(colabArea, { tabla, op: "select", columnas: "*" });
+    assert.match(sql[0].s, /empresa_programa_modulos/);
+    assert.match(sql[0].s, /liberado = 1/);
+    assert.ok(sql[0].p.includes(E1) && sql[0].p.includes(AREA), `${tabla}: filtra por su empresa y su área`);
+    reiniciar();
+    await db({ ...colab, area_id: null }, { tabla, op: "select", columnas: "*" });
+    assert.match(sql[0].s, /1=0/, `${tabla}: sin área no ve ningún curso`);
+    reiniciar();
+    await db(editor, { tabla, op: "select", columnas: "*" });
+    assert.ok(!/empresa_programa_modulos/.test(sql[0].s), `${tabla}: el staff ve el catálogo completo`);
+  }
+});
+
+test("cursos: la asignación por área sólo se escribe con asignar_programa_area", async () => {
+  reiniciar();
+  for (const tabla of ["empresa_programa_areas", "empresa_programa_modulos"]) {
+    const valores = { empresa_id: E1, programa_id: PROG, area_id: AREA, liberado: true, modulo_id: MOD };
+    assert.equal((await db(admin, { tabla, op: "insert", valores })).codigo, 403, `${tabla} no se inserta por la API de datos`);
+    assert.equal((await db(admin, { tabla, op: "delete", filtros: [["area_id", "eq", AREA]] })).codigo, 403);
+  }
+  assert.equal((await db(colab, { tabla: "empresa_programas", op: "insert", valores: { empresa_id: E1, programa_id: PROG } })).codigo, 403, "el colaborador no adquiere cursos");
+  assert.equal((await db(editor, { tabla: "empresa_programas", op: "insert", valores: { empresa_id: E1, programa_id: PROG } })).codigo, 403, "el editor no administra empresas");
+  assert.equal((await db(admin, { tabla: "empresas", op: "update", valores: { programa_id: PROG }, filtros: [["id", "eq", E1]] })).codigo, 400, "la columna vieja ya no se usa");
+});
+
+test("asignar_programa_area: sólo el analista de la empresa, con ids válidos", async () => {
+  reiniciar();
+  const args = { p_empresa: E1, p_programa: PROG, p_area: AREA, p_modulos: [MOD], p_liberado: true };
+  for (const u of [colab, editor]) assert.equal((await rpc(u, "asignar_programa_area", args)).codigo, 403);
+  assert.ok(!sql.some((x) => /empresa_programa/.test(x.s)), "no toca las asignaciones si no tiene permiso");
+  assert.equal((await rpc(admin, "asignar_programa_area", { ...args, p_modulos: ["x' OR 1=1"] })).codigo, 400);
+  assert.equal((await rpc(admin, "asignar_programa_area", { ...args, p_modulos: "todos" })).codigo, 400);
+});
+
+test("asignar_programa_area: valida curso adquirido, área de la empresa y módulos del curso", async () => {
+  const responder = (r) => { conexion.query = async (s, p) => { sql.push({ s, p }); return [r(s), []]; }; };
+  reiniciar(); responder(() => []);
+  assert.match(msg(await rpc(admin, "asignar_programa_area", { p_empresa: E1, p_programa: PROG, p_area: AREA, p_modulos: [MOD] })), /no ha adquirido/);
+  reiniciar(); responder((s) => (/FROM empresa_programas/.test(s) ? [{ 1: 1 }] : []));
+  assert.match(msg(await rpc(admin, "asignar_programa_area", { p_empresa: E1, p_programa: PROG, p_area: AREA, p_modulos: [MOD] })), /no pertenece a la empresa/);
+  reiniciar(); responder((s) => (/FROM empresa_programas|FROM areas/.test(s) ? [{ 1: 1 }] : []));
+  assert.match(msg(await rpc(admin, "asignar_programa_area", { p_empresa: E1, p_programa: PROG, p_area: AREA, p_modulos: [MOD] })), /no pertenecen a este curso/);
+  reiniciar(); responder((s) => (/FROM empresa_programas|FROM areas/.test(s) ? [{ 1: 1 }] : /FROM modulos/.test(s) ? [{ id: MOD }] : []));
+  assert.equal((await rpc(admin, "asignar_programa_area", { p_empresa: E1, p_programa: PROG, p_area: AREA, p_modulos: [MOD], p_liberado: true })).codigo, 200);
+  assert.ok(sql.some((x) => /INSERT INTO empresa_programa_areas/.test(x.s) && x.p.includes(1)), "guarda la liberación del área");
+  assert.ok(sql.some((x) => /INSERT IGNORE INTO empresa_programa_modulos/.test(x.s) && x.p.includes(MOD)));
+  reiniciar(); responder((s) => (/FROM empresa_programas|FROM areas/.test(s) ? [{ 1: 1 }] : []));
+  assert.equal((await rpc(admin, "asignar_programa_area", { p_empresa: E1, p_programa: PROG, p_area: AREA, p_modulos: [] })).codigo, 200);
+  assert.ok(sql.some((x) => /DELETE FROM empresa_programa_areas/.test(x.s)), "sin módulos, el curso deja de aplicarse al área");
+});
+
+test("completar_modulo y evaluaciones: sólo módulos asignados al área del colaborador", async () => {
+  reiniciar();
+  const r = await rpc(colabArea, "completar_modulo", { p_modulo: MOD });
+  assert.equal(r.codigo, 403);
+  assert.match(sql[0].s, /empresa_programa_modulos/);
+  assert.ok(sql[0].p.includes(AREA));
+  reiniciar(); simular();
+  conexion.query = async (s, p) => { sql.push({ s, p });
+    if (/FROM cuestionarios WHERE id/.test(s)) return [[{ tipo: "modulo" }], []];
+    if (/FROM reactivos WHERE cuestionario_id/.test(s)) return [[{ id: "r1", tipo: "likert" }], []];
+    if (/evaluacion_id = \?/.test(s)) return [[{ 1: 1 }], []];       // la evaluación sí es del módulo…
+    return [[], []]; };                                              // …pero el módulo no está asignado
+  const e = await rpc(colabArea, "enviar_respuestas", { p_cuestionario: QID, p_valores: { r1: 4 }, p_modulo: MOD });
+  assert.equal(e.codigo, 403);
+  assert.ok(!sql.some((x) => /INSERT INTO respuestas/.test(x.s)), "no guarda la respuesta");
+});
+
+test("archivos: el colaborador sólo firma archivos de sus módulos o recursos visibles", async () => {
+  reiniciar();
+  assert.equal(await puedeVerContenido(editor, "programas/x/modulo-1/video.mp4"), true);
+  assert.equal(sql.length, 0, "el staff no necesita consulta");
+  assert.equal(await puedeVerContenido(colabArea, "programas/x/modulo-1/video.mp4"), false);
+  assert.match(sql[0].s, /empresa_programa_modulos/);
+  assert.match(sql[0].s, /FROM recursos/);
+  assert.ok(sql[0].p.includes(AREA));
 });
