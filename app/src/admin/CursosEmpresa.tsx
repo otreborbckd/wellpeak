@@ -164,8 +164,9 @@ function Curso({ programa, areas, datos, trabajando, guardar, liberar, retirar }
             <tr><td><b>Liberado</b><div className="muted" style={{ fontSize: 12 }}>El área ve el curso en su ruta</div></td>
               {areas.map((a) => { const s = elegidos(a.id), on = liberada(a.id); return (
                 <td key={a.id} style={{ textAlign: "center" }}>
-                  <span className="toggle"><input type="checkbox" disabled={!s.size} checked={on} aria-label={`Liberar para ${a.nombre}`}
-                    onChange={(x) => liberar(a, enOrden(s), x.target.checked)} /><span /></span>
+                  <label className="toggle" style={{ cursor: s.size ? "pointer" : "not-allowed", opacity: s.size ? 1 : 0.5 }}>
+                    <input type="checkbox" disabled={!s.size} checked={on} aria-label={`Liberar para ${a.nombre}`}
+                      onChange={(x) => liberar(a, enOrden(s), x.target.checked)} /><span /></label>
                   <div className="muted num" style={{ fontSize: 11 }}>{s.size}/{mods.length} · {mods.filter((m) => s.has(m.id)).reduce((t, m) => t + (m.duracion_min ?? 0), 0)} min</div>
                 </td>); })}</tr>
           </tfoot>
