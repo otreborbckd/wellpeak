@@ -66,6 +66,11 @@ Requisitos: **Node.js 20.6 o superior** y **MySQL 8.0.16 o superior** corriendo 
    Busca cada módulo en `programas/<programa>/modulo-<n>/video.mp4` y `material.pdf`, donde `<programa>` sale del nombre del programa en la plantilla (`--probar` imprime la ruta exacta). No copia nada, sólo registra los módulos en la base; la app sirve los archivos con enlaces prefirmados de S3. Un programa nuevo sólo necesita su carpeta en S3 y su Excel. Sin `S3_CONTENIDO`, el mismo comando sin `--carpeta` lee de `almacen/contenido/`.
    Videos: MP4 H.264, 720p.
 
+   **Retroalimentación de las preguntas:** columnas L (mensaje si acierta), M (si falla, general) y N–R (mensaje por opción A–E) de la hoja Preguntas. Para cargarla en un programa que ya existe y tiene respuestas, sin borrar nada:
+   ```bash
+   npm run importar -- --excel ./PULSE_carga_programa.xlsx --actualizar-mensajes
+   ```
+
 ### Correo
 Sin `SMTP_HOST` en `.env`, las invitaciones y la recuperación de contraseña **imprimen el enlace en la consola del servidor** (cópialo y ábrelo). Para enviar correos reales, llena las variables `SMTP_*` (Gmail con contraseña de aplicación, Outlook, Resend, SendGrid…).
 
@@ -94,8 +99,10 @@ almacen/             (se crea sola) contenido/ privado y marcas/ público
 
 - **Confidencialidad:** los resultados agregados (`resultados_empresa`, `comentarios_empresa`) ocultan grupos con menos de 5 respuestas (`umbral_confidencialidad()`).
 - **Quién ve qué:** colaborador → sólo lo suyo. Consultor → empresas asignadas, incluidos resultados individuales. Editor → contenido, sin resultados. Superadmin → todo. Se aplica con RLS en la base de datos, no sólo en la interfaz.
-- La respuesta correcta de las evaluaciones no es legible por colaboradores (permiso por columna); se muestra sólo después de responder (`resultado_evaluacion`).
-- El diagnóstico de clima se responde una sola vez; las evaluaciones de módulo pueden repetirse.
+- La respuesta correcta y los mensajes de retroalimentación no son legibles por colaboradores (permiso por columna).
+- **Evaluación de módulo, pregunta por pregunta** (`responder_reactivo`): en opción múltiple, si la respuesta es incorrecta se le indica (con el mensaje de esa opción o el general) y reintenta; al acertar ve la explicación y puede pasar a la siguiente. Cada intento se registra en `intentos_reactivo` (con empresa y área, para reportes). Las preguntas abiertas se guardan en `respuestas_abiertas` y las califica el superadmin o el consultor en *Evaluación › Respuestas abiertas*. Al resolver la última pregunta el módulo queda completado.
+- **Sin saltarse pasos:** el servidor arma la misma ruta que la app (`server/ruta.mjs`) y sólo acepta el paso siguiente: no deja responder, marcar como visto ni abrir los archivos de un módulo bloqueado. Los avances registrados antes de esta regla se conservan.
+- El diagnóstico de clima se responde una sola vez.
 - Registro por código: el disparador `alta_perfil` rechaza códigos o áreas no válidos.
 - **Aviso de privacidad:** sustituir el texto de `app/src/colab/Acceso.tsx › AvisoPrivacidad` y `app/src/lib/textos.ts` por la versión aprobada por el abogado antes de invitar colaboradores reales.
 

@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS reactivos (
   opciones        JSON,                               -- ["Opción A", "Opción B", ...] para 'multiple'
   correcta        INT,                                -- índice 0..n-1; sólo evaluaciones de módulo
   dimension       VARCHAR(100),                       -- dimensión de clima para 'likert'
+  msg_acierto     TEXT,                               -- retroalimentación al acertar (Excel col. L)
+  msg_error       TEXT,                               -- retroalimentación general al fallar (col. M)
+  msg_opciones    JSON,                               -- mensaje por opción elegida (cols. N–R), mismo índice que opciones
   UNIQUE KEY (cuestionario_id, orden),
   FOREIGN KEY (cuestionario_id) REFERENCES cuestionarios(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -245,6 +248,63 @@ CREATE TABLE IF NOT EXISTS bitacora (
   created_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   FOREIGN KEY (perfil_id) REFERENCES perfiles(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Cada vez que el colaborador comprueba una opción en una evaluación de módulo (opción múltiple).
+-- Se reintenta hasta acertar; «intento» cuenta 1, 2, 3… por persona y pregunta.
+CREATE TABLE IF NOT EXISTS intentos_reactivo (
+  id              CHAR(36)    NOT NULL DEFAULT (UUID()) PRIMARY KEY,
+  perfil_id       CHAR(36)    NOT NULL,
+  reactivo_id     CHAR(36)    NOT NULL,
+  cuestionario_id CHAR(36)    NOT NULL,
+  modulo_id       CHAR(36),
+  empresa_id      CHAR(36),                       -- copia al responder (para reportes por empresa y área)
+  area_id         CHAR(36),
+  intento         INT         NOT NULL,
+  opcion          INT         NOT NULL,
+  correcta        TINYINT(1)  NOT NULL,
+  created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY (perfil_id, reactivo_id, intento),
+  KEY (perfil_id, cuestionario_id),
+  KEY (empresa_id, area_id, cuestionario_id),
+  FOREIGN KEY (perfil_id)       REFERENCES perfiles(id)      ON DELETE CASCADE,
+  FOREIGN KEY (reactivo_id)     REFERENCES reactivos(id)     ON DELETE CASCADE,
+  FOREIGN KEY (cuestionario_id) REFERENCES cuestionarios(id) ON DELETE CASCADE,
+  FOREIGN KEY (modulo_id)       REFERENCES modulos(id)       ON DELETE SET NULL,
+  FOREIGN KEY (empresa_id)      REFERENCES empresas(id)      ON DELETE SET NULL,
+  FOREIGN KEY (area_id)         REFERENCES areas(id)         ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Respuestas abiertas (y de escala) de las evaluaciones de módulo. Las abiertas las califica un administrador.
+CREATE TABLE IF NOT EXISTS respuestas_abiertas (
+  id              CHAR(36)    NOT NULL DEFAULT (UUID()) PRIMARY KEY,
+  perfil_id       CHAR(36)    NOT NULL,
+  reactivo_id     CHAR(36)    NOT NULL,
+  cuestionario_id CHAR(36)    NOT NULL,
+  modulo_id       CHAR(36),
+  empresa_id      CHAR(36),
+  area_id         CHAR(36),
+  texto           TEXT        NOT NULL,
+  calificacion    ENUM('aprobada','no_aprobada'),  -- NULL = pendiente de calificar
+  comentario      TEXT,
+  calificado_por  CHAR(36),
+  calificado_at   DATETIME(3),
+  created_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY (perfil_id, reactivo_id),
+  KEY (empresa_id, calificacion),
+  FOREIGN KEY (perfil_id)       REFERENCES perfiles(id)      ON DELETE CASCADE,
+  FOREIGN KEY (reactivo_id)     REFERENCES reactivos(id)     ON DELETE CASCADE,
+  FOREIGN KEY (cuestionario_id) REFERENCES cuestionarios(id) ON DELETE CASCADE,
+  FOREIGN KEY (modulo_id)       REFERENCES modulos(id)       ON DELETE SET NULL,
+  FOREIGN KEY (empresa_id)      REFERENCES empresas(id)      ON DELETE SET NULL,
+  FOREIGN KEY (area_id)         REFERENCES areas(id)         ON DELETE SET NULL,
+  FOREIGN KEY (calificado_por)  REFERENCES perfiles(id)      ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ---------- Migración: mensajes de retroalimentación en reactivos (bases creadas antes) ----------
+SET @falta = (SELECT COUNT(*) = 0 FROM information_schema.columns
+               WHERE table_schema = DATABASE() AND table_name = 'reactivos' AND column_name = 'msg_acierto');
+SET @sql = IF(@falta, 'ALTER TABLE reactivos ADD COLUMN msg_acierto TEXT, ADD COLUMN msg_error TEXT, ADD COLUMN msg_opciones JSON', 'DO 0');
+PREPARE paso FROM @sql; EXECUTE paso; DEALLOCATE PREPARE paso;
 
 -- ---------- Migración: curso único por empresa → cursos por área ----------
 -- Las empresas que tenían empresas.programa_id pasan a tener ese curso en todas sus áreas, con todos los módulos

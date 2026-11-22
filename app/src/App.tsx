@@ -8,6 +8,7 @@ import { Evaluaciones, Inicio, Perfil, Recursos, Reporte, Ruta } from "./colab/P
 import { Aviso, CuestionarioPantalla, ModuloPantalla, Resultado } from "./colab/Actividad";
 import { ConsolaLayout } from "./admin/Consola";
 import { Colaboradores, Contenido, Empresas, Equipo, Resultados, Tablero } from "./admin/Paginas";
+import { Abiertas } from "./admin/Abiertas";
 import type { Rol } from "./lib/tipos";
 
 function Mensaje({ titulo, texto }: { titulo: string; texto: string }) {
@@ -74,6 +75,7 @@ export default function App() {
         <Route path="colaboradores" element={<Staff roles={["superadmin", "consultor"]}><Colaboradores /></Staff>} />
         <Route path="contenido" element={<Contenido />} />
         <Route path="resultados" element={<Staff roles={["superadmin", "consultor"]}><Resultados /></Staff>} />
+        <Route path="abiertas" element={<Staff roles={["superadmin", "consultor"]}><Abiertas /></Staff>} />
         <Route path="equipo" element={<Staff roles={["superadmin"]}><Equipo /></Staff>} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

@@ -1,6 +1,7 @@
 // PULSE · POST /api/rpc/:funcion — lógica de negocio (antes funciones SQL de Supabase)
 import { pool, transaccion, ErrorNegocio, mensajeDeError } from "./db.mjs";
 import { esStaff, puedeEditarContenido, esAnalistaDe, moduloAsignado } from "./permisos.mjs";
+import { estadoPaso } from "./ruta.mjs";
 import { calcularResultados, calcularComentarios, UMBRAL_CONFIDENCIALIDAD } from "./agregados.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,13 +52,10 @@ async function enviar_respuestas({ p_cuestionario, p_valores, p_modulo = null, p
       const [ya] = await con.query("SELECT 1 FROM respuestas WHERE perfil_id = ? AND cuestionario_id = ?", [u.id, p_cuestionario]);
       if (ya.length) throw new ErrorNegocio("Este cuestionario ya fue respondido");
     }
-    if (p_modulo) {
-      const [m] = await con.query("SELECT 1 FROM modulos WHERE id = ? AND evaluacion_id = ?", [p_modulo, p_cuestionario]);
-      if (!m.length) throw new ErrorNegocio("La evaluación no corresponde al módulo");
-      const asignado = moduloAsignado(u, "id");
-      const [ok] = await con.query(`SELECT 1 FROM modulos WHERE id = ? AND ${asignado.sql}`, [p_modulo, ...asignado.params]);
-      if (!ok.length) throw new ErrorNegocio("Este módulo no está asignado a tu área", 403);
-    }
+    // Las evaluaciones de módulo se responden pregunta por pregunta (responder_reactivo)
+    if (q.tipo === "modulo" || p_modulo) throw new ErrorNegocio("Esta evaluación se responde pregunta por pregunta");
+    // Respeta el orden de la ruta (diagnóstico, punto de partida, eventos)
+    if (await estadoPaso(u, "cuestionario", p_cuestionario, con) === "bloqueado") throw new ErrorNegocio("Primero termina el paso anterior de tu ruta", 403);
 
     await con.query(
       `INSERT INTO respuestas (id, perfil_id, cuestionario_id, valores, empresa_id, area_id, evento_id)
@@ -65,7 +63,6 @@ async function enviar_respuestas({ p_cuestionario, p_valores, p_modulo = null, p
        ON DUPLICATE KEY UPDATE valores = VALUES(valores), created_at = NOW(3)`,
       [u.id, p_cuestionario, JSON.stringify(p_valores), u.empresa_id, u.area_id, p_evento]);
     await con.query("DELETE FROM borradores WHERE perfil_id = ? AND cuestionario_id = ?", [u.id, p_cuestionario]);
-    if (p_modulo) await con.query("INSERT IGNORE INTO avance (perfil_id, modulo_id) VALUES (?, ?)", [u.id, p_modulo]);
 
     const [[fila]] = await con.query("SELECT id FROM respuestas WHERE perfil_id = ? AND cuestionario_id = ?", [u.id, p_cuestionario]);
     return fila.id;
@@ -78,19 +75,178 @@ async function completar_modulo({ p_modulo }, u) {
   const asignado = moduloAsignado(u, "id");
   const [[m]] = await pool.query(`SELECT evaluacion_id FROM modulos WHERE id = ? AND ${asignado.sql}`, [p_modulo, ...asignado.params]);
   if (!m) throw new ErrorNegocio("Este módulo no está asignado a tu área", 403);
-  if (m.evaluacion_id) throw new ErrorNegocio("Este módulo se completa al enviar su evaluación");
+  if (m.evaluacion_id) throw new ErrorNegocio("Este módulo se completa al terminar su evaluación");
+  const estado = await estadoPaso(u, "modulo", p_modulo);
+  if (estado === "hecho") return null;
+  if (estado !== "siguiente") throw new ErrorNegocio("Primero termina el módulo anterior", 403);
   await pool.query("INSERT IGNORE INTO avance (perfil_id, modulo_id) VALUES (?, ?)", [u.id, p_modulo]);
   return null;
 }
 
-// Retroalimentación de una evaluación de módulo, sólo después de responderla
+// ---------- Evaluación de módulo, pregunta por pregunta ----------
+// Opción múltiple: se reintenta hasta acertar y cada intento se registra (intentos_reactivo).
+// Abiertas (y de escala): se guardan una vez; las abiertas las califica un administrador (respuestas_abiertas).
+// Al resolver la última pregunta el módulo queda completado.
+
+const parsear = (v) => (typeof v === "string" ? JSON.parse(v) : v);
+
+/** Evaluación del módulo y lo que la persona ya resolvió de ella. */
+async function cargarEvaluacion(con, u, p_modulo) {
+  const asignado = moduloAsignado(u, "id");
+  const [[m]] = await con.query(`SELECT id, evaluacion_id FROM modulos WHERE id = ? AND ${asignado.sql}`, [p_modulo, ...asignado.params]);
+  if (!m) throw new ErrorNegocio("Este módulo no está asignado a tu área", 403);
+  if (!m.evaluacion_id) throw new ErrorNegocio("Este módulo no tiene evaluación");
+  const [reactivos] = await con.query(
+    "SELECT id, orden, tipo, opciones, correcta, msg_acierto, msg_error, msg_opciones FROM reactivos WHERE cuestionario_id = ? ORDER BY orden",
+    [m.evaluacion_id]);
+  const [intentos] = await con.query(
+    "SELECT reactivo_id, intento, opcion, correcta FROM intentos_reactivo WHERE perfil_id = ? AND cuestionario_id = ? ORDER BY intento",
+    [u.id, m.evaluacion_id]);
+  const [abiertas] = await con.query(
+    "SELECT reactivo_id, texto FROM respuestas_abiertas WHERE perfil_id = ? AND cuestionario_id = ?", [u.id, m.evaluacion_id]);
+  const resuelta = (r) => r.tipo === "multiple"
+    ? intentos.some((i) => i.reactivo_id === r.id && (i.correcta || r.correcta == null))
+    : abiertas.some((a) => a.reactivo_id === r.id);
+  return { modulo: m, reactivos, intentos, abiertas, resuelta };
+}
+
+/** Estado para retomar la evaluación: qué preguntas ya resolvió, qué opciones falló y la explicación de las acertadas. */
+async function estado_evaluacion({ p_modulo }, u) {
+  uuid(p_modulo, "Módulo");
+  const ev = await cargarEvaluacion(pool, u, p_modulo);
+  return {
+    cuestionario_id: ev.modulo.evaluacion_id,
+    estado: await estadoPaso(u, "modulo", p_modulo),
+    reactivos: ev.reactivos.map((r) => {
+      const mios = ev.intentos.filter((i) => i.reactivo_id === r.id);
+      const ok = ev.resuelta(r);
+      return {
+        reactivo_id: r.id, resuelta: ok, intentos: mios.length,
+        falladas: mios.filter((i) => !i.correcta).map((i) => i.opcion),
+        // Sólo de las ya resueltas se revela la opción correcta y su explicación
+        opcion: ok && r.tipo === "multiple" ? ((mios.find((i) => i.correcta) ?? mios.at(-1))?.opcion ?? null) : null,
+        mensaje: ok && r.tipo === "multiple" ? r.msg_acierto ?? null : null,
+        texto: ev.abiertas.find((a) => a.reactivo_id === r.id)?.texto ?? null,
+      };
+    }),
+  };
+}
+
+async function responder_reactivo({ p_modulo, p_reactivo, p_valor }, u) {
+  uuid(p_modulo, "Módulo"); uuid(p_reactivo, "Pregunta");
+  if (u.estado === "Suspendido") throw new ErrorNegocio("Acceso restringido", 403);
+
+  return transaccion(async (con) => {
+    await con.query("SELECT id FROM perfiles WHERE id = ? FOR UPDATE", [u.id]);   // un intento a la vez por persona
+    const estado = await estadoPaso(u, "modulo", p_modulo, con);
+    if (estado === "hecho") throw new ErrorNegocio("Ya completaste este módulo", 409);
+    if (estado !== "siguiente") throw new ErrorNegocio("Primero termina el paso anterior de tu ruta", 403);
+
+    const ev = await cargarEvaluacion(con, u, p_modulo);
+    const k = ev.reactivos.findIndex((r) => r.id === p_reactivo);
+    if (k < 0) throw new ErrorNegocio("La pregunta no corresponde a este módulo");
+    const r = ev.reactivos[k];
+    if (ev.reactivos.slice(0, k).some((x) => !ev.resuelta(x))) throw new ErrorNegocio("Primero responde correctamente la pregunta anterior");
+    const base = [u.id, r.id, ev.modulo.evaluacion_id, p_modulo, u.empresa_id, u.area_id];
+
+    let resultado;
+    if (r.tipo === "multiple") {
+      const opciones = parsear(r.opciones) ?? [];
+      if (!Number.isInteger(p_valor) || p_valor < 0 || p_valor >= opciones.length) throw new ErrorNegocio("Opción no válida");
+      const mios = ev.intentos.filter((i) => i.reactivo_id === r.id);
+      if (ev.resuelta(r)) {   // ya acertada (doble clic o recarga): no cuenta otro intento
+        resultado = { correcta: true, intento: mios.length, mensaje: r.msg_acierto ?? null };
+      } else {
+        const correcta = r.correcta == null || p_valor === r.correcta;
+        const intento = mios.length + 1;
+        await con.query(
+          `INSERT INTO intentos_reactivo (id, perfil_id, reactivo_id, cuestionario_id, modulo_id, empresa_id, area_id, intento, opcion, correcta)
+           VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [...base, intento, p_valor, correcta ? 1 : 0]);
+        const porOpcion = parsear(r.msg_opciones)?.[p_valor] || null;
+        resultado = { correcta, intento, mensaje: correcta ? (r.msg_acierto ?? porOpcion) : (porOpcion ?? r.msg_error ?? null) };
+        ev.intentos.push({ reactivo_id: r.id, intento, opcion: p_valor, correcta: correcta ? 1 : 0 });
+      }
+    } else {
+      let texto;
+      if (r.tipo === "likert") {
+        if (![1, 2, 3, 4, 5].includes(p_valor)) throw new ErrorNegocio("Valor fuera de escala");
+        texto = String(p_valor);
+      } else {
+        texto = String(p_valor ?? "").trim();
+        if (!texto) throw new ErrorNegocio("Escribe tu respuesta");
+        if (texto.length > 5000) throw new ErrorNegocio("La respuesta es demasiado larga (máximo 5000 caracteres)");
+      }
+      // Se puede corregir mientras no esté calificada
+      await con.query(
+        `INSERT INTO respuestas_abiertas (id, perfil_id, reactivo_id, cuestionario_id, modulo_id, empresa_id, area_id, texto)
+         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE texto = IF(calificacion IS NULL, VALUES(texto), texto)`, [...base, texto]);
+      ev.abiertas.push({ reactivo_id: r.id, texto });
+      resultado = { correcta: null, intento: null, mensaje: null };
+    }
+
+    // ¿Era la última pendiente? Se cierra la evaluación y el módulo queda completado.
+    const completado = ev.reactivos.every((x) => ev.resuelta(x));
+    if (completado) {
+      const valores = Object.fromEntries(ev.reactivos.map((x) => {
+        if (x.tipo !== "multiple") { const t = ev.abiertas.find((a) => a.reactivo_id === x.id)?.texto ?? ""; return [x.id, x.tipo === "likert" ? Number(t) : t]; }
+        const i = ev.intentos.filter((y) => y.reactivo_id === x.id);
+        return [x.id, (i.find((y) => y.correcta) ?? i.at(-1)).opcion];
+      }));
+      await con.query(
+        `INSERT INTO respuestas (id, perfil_id, cuestionario_id, valores, empresa_id, area_id)
+         VALUES (UUID(), ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE valores = VALUES(valores), created_at = NOW(3)`,
+        [u.id, ev.modulo.evaluacion_id, JSON.stringify(valores), u.empresa_id, u.area_id]);
+      await con.query("DELETE FROM borradores WHERE perfil_id = ? AND cuestionario_id = ?", [u.id, ev.modulo.evaluacion_id]);
+      await con.query("INSERT IGNORE INTO avance (perfil_id, modulo_id) VALUES (?, ?)", [u.id, p_modulo]);
+    }
+    return { ...resultado, completado };
+  });
+}
+
+// Resumen de una evaluación de módulo, sólo después de terminarla
 async function resultado_evaluacion({ p_cuestionario }, u) {
   uuid(p_cuestionario, "Cuestionario");
   const [filas] = await pool.query(
-    `SELECT r.id AS reactivo_id, r.orden, r.tipo, r.texto, r.opciones, r.correcta, x.valores
+    `SELECT r.id AS reactivo_id, r.orden, r.tipo, r.texto, r.opciones, r.correcta, r.msg_acierto, x.valores,
+            (SELECT COUNT(*) FROM intentos_reactivo i WHERE i.perfil_id = x.perfil_id AND i.reactivo_id = r.id) AS intentos,
+            a.calificacion, a.comentario
        FROM reactivos r JOIN respuestas x ON x.cuestionario_id = r.cuestionario_id AND x.perfil_id = ?
+       LEFT JOIN respuestas_abiertas a ON a.perfil_id = x.perfil_id AND a.reactivo_id = r.id
       WHERE r.cuestionario_id = ? ORDER BY r.orden`, [u.id, p_cuestionario]);
-  return filas.map(({ valores, ...f }) => ({ ...f, mi_respuesta: valores?.[f.reactivo_id] ?? null }));
+  return filas.map(({ valores, ...f }) => ({ ...f, intentos: Number(f.intentos), mi_respuesta: parsear(valores)?.[f.reactivo_id] ?? null }));
+}
+
+// ---------- Calificación de respuestas abiertas (superadmin y consultor de la empresa) ----------
+async function abiertas_empresa({ p_empresa, p_pendientes = true }, u) {
+  uuid(p_empresa, "Empresa");
+  if (!(await esAnalistaDe(u, p_empresa))) throw new ErrorNegocio("Sin acceso a esta empresa", 403);
+  const [filas] = await pool.query(
+    `SELECT a.id, a.texto, a.calificacion, a.comentario, a.created_at, a.calificado_at,
+            p.nombre, p.apellido, ar.nombre AS area, r.texto AS pregunta, m.titulo AS modulo, m.orden AS modulo_orden, pr.nombre AS programa
+       FROM respuestas_abiertas a
+       JOIN reactivos r ON r.id = a.reactivo_id AND r.tipo = 'abierta'
+       JOIN perfiles p ON p.id = a.perfil_id
+       LEFT JOIN areas ar ON ar.id = a.area_id
+       LEFT JOIN modulos m ON m.id = a.modulo_id
+       LEFT JOIN programas pr ON pr.id = m.programa_id
+      WHERE a.empresa_id = ? ${p_pendientes ? "AND a.calificacion IS NULL" : ""}
+      ORDER BY a.calificacion IS NOT NULL, a.created_at
+      LIMIT 500`, [p_empresa]);
+  return filas;
+}
+
+async function calificar_abierta({ p_id, p_calificacion = null, p_comentario = null }, u) {
+  uuid(p_id, "Respuesta");
+  if (!["aprobada", "no_aprobada", null].includes(p_calificacion)) throw new ErrorNegocio("Calificación no válida");
+  const [[a]] = await pool.query("SELECT empresa_id FROM respuestas_abiertas WHERE id = ?", [p_id]);
+  if (!a || !a.empresa_id || !(await esAnalistaDe(u, a.empresa_id))) throw new ErrorNegocio("Sin acceso a esta respuesta", 403);
+  const comentario = p_comentario == null ? null : String(p_comentario).trim().slice(0, 2000) || null;
+  await pool.query(
+    "UPDATE respuestas_abiertas SET calificacion = ?, comentario = ?, calificado_por = ?, calificado_at = ? WHERE id = ?",
+    [p_calificacion, comentario, p_calificacion ? u.id : null, p_calificacion ? new Date() : null, p_id]);
+  return null;
 }
 
 // ---------- Staff ----------
@@ -181,7 +337,8 @@ async function comentarios_empresa({ p_empresa }, u) {
 const umbral_confidencialidad = async () => UMBRAL_CONFIDENCIALIDAD;
 
 const FUNCIONES = {
-  aceptar_aviso, enviar_respuestas, completar_modulo, resultado_evaluacion,
+  aceptar_aviso, enviar_respuestas, completar_modulo, resultado_evaluacion, estado_evaluacion, responder_reactivo,
+  abiertas_empresa, calificar_abierta,
   reactivos_completos, registrar, asignar_programa_area, resultados_empresa, comentarios_empresa, umbral_confidencialidad,
 };
 const PUBLICAS = { empresa_por_codigo };

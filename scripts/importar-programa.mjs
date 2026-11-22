@@ -13,6 +13,8 @@
 //                  cualquier subcarpeta. Se copian a almacen/contenido con la estructura de arriba.
 //   --probar      Revisa la plantilla y los archivos sin cargar nada.
 //   --reemplazar  Si ya existe un programa con el mismo nombre y nadie ha respondido sus evaluaciones, lo reemplaza.
+//   --actualizar-mensajes  Sólo refresca la retroalimentación (columnas L–R de Preguntas) de un programa ya cargado,
+//                  aunque ya tenga respuestas. No revisa archivos ni cambia nada más.
 import ExcelJS from "exceljs";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -28,6 +30,7 @@ if (!args.excel || args.carpeta === true) {
   process.exit(1);
 }
 const PROBAR = !!args.probar;
+const SOLO_MENSAJES = !!args["actualizar-mensajes"];
 
 const texto = (c) => {
   const v = c?.value;
@@ -90,7 +93,7 @@ function resolver(celda, num, ext) {
 
 // Sin --carpeta: lo que ya está en el almacén de contenido, con los nombres que genera este mismo importador
 let enContenido = new Set();
-if (!args.carpeta) {
+if (!args.carpeta && !SOLO_MENSAJES) {
   console.log(`Buscando archivos en ${origenContenido}${carpetaStorage}/`);
   try { enContenido = new Set(await listarContenido(`${carpetaStorage}/`)); }
   catch (e) { console.error(`No se pudo leer ${origenContenido}: ${e.message}`); process.exit(1); }
@@ -127,10 +130,15 @@ hq.eachRow((row, n) => {
   const correcta = letra ? "ABCDE".indexOf(letra) : null;
   if (tipo === "multiple" && opciones.length < 2) errores.push(`Preguntas fila ${n}: opción múltiple necesita al menos 2 opciones`);
   if (correcta !== null && (correcta < 0 || correcta >= opciones.length)) errores.push(`Preguntas fila ${n}: respuesta correcta «${letra}» fuera de las opciones`);
+  // Retroalimentación (opcional): L = al acertar, M = al fallar (general), N–R = mensaje por opción A–E
+  const msgOpciones = [14, 15, 16, 17, 18].slice(0, opciones.length).map((c) => texto(row.getCell(c)) || null);
   const lista = preguntas.get(codigo) ?? [];
   lista.push({ orden: Number(texto(row.getCell(2))) || lista.length + 1, tipo, texto: pregunta,
     opciones: tipo === "multiple" ? opciones : null, correcta: tipo === "multiple" ? correcta : null,
-    dimension: texto(row.getCell(11)) || null });
+    dimension: texto(row.getCell(11)) || null,
+    msg_acierto: tipo === "multiple" ? texto(row.getCell(12)) || null : null,
+    msg_error: tipo === "multiple" ? texto(row.getCell(13)) || null : null,
+    msg_opciones: tipo === "multiple" && msgOpciones.some(Boolean) ? msgOpciones : null });
   preguntas.set(codigo, lista);
 });
 
@@ -145,7 +153,7 @@ for (const m of modulos) {
   if (m.soloVideo) console.log(`Módulo ${m.num}: solo video (sin PDF ni evaluación)`);
   else if (!preguntas.get(codigo)?.length) errores.push(`Módulo ${m.num}: sin preguntas de evaluación (${codigo})`);
   for (const [tipo, ruta, ejemplo] of [["video", m.video, `MODULO ${m.num}.mp4`], ["PDF", m.pdf, `PDF ${m.num} ….pdf`]]) {
-    if (!ruta && tipo === "PDF" && m.soloVideo) continue;
+    if (SOLO_MENSAJES || (!ruta && tipo === "PDF" && m.soloVideo)) continue;
     if (!args.carpeta) {
       if (!ruta) errores.push(`Falta el ${tipo} del módulo ${m.num}: ${origenContenido}${carpetaStorage}/modulo-${numero(m.num)}/${tipo === "video" ? "video.mp4" : "material.pdf"}`);
     } else if (!ruta) errores.push(`Falta el ${tipo} del módulo ${m.num} (escribe su ruta en la hoja Modulos o nombra el archivo «${ejemplo}»)`);
@@ -160,12 +168,41 @@ if (PROBAR) { console.log("\nPlantilla y archivos correctos. Ejecuta sin --proba
 
 // ---------- 2. Cargar a MySQL ----------
 const [[existente]] = await pool.query("SELECT id FROM programas WHERE nombre = ?", [programa.nombre]);
+
+// --actualizar-mensajes: sólo actualiza la retroalimentación de las preguntas de un programa ya cargado
+// (por cuestionario y número de pregunta). No borra ni cambia nada más, así que sirve aunque ya haya respuestas.
+if (SOLO_MENSAJES) {
+  if (!existente) { console.error(`No existe «${programa.nombre}»: impórtalo primero sin --actualizar-mensajes.`); process.exit(1); }
+  let n = 0, sinPregunta = 0;
+  try {
+    await transaccion(async (con) => {
+      for (const [codigo, lista] of preguntas) {
+        for (const r of lista) {
+          const [res] = await con.query(
+            `UPDATE reactivos x JOIN cuestionarios q ON q.id = x.cuestionario_id
+                SET x.msg_acierto = ?, x.msg_error = ?, x.msg_opciones = ?
+              WHERE q.codigo = ? AND x.orden = ?`,
+            [r.msg_acierto, r.msg_error, r.msg_opciones ? JSON.stringify(r.msg_opciones) : null, `${PREF}-${codigo}`, r.orden]);
+          if (res.affectedRows) n += 1; else sinPregunta += 1;
+        }
+      }
+    });
+  } finally { await pool.end(); }
+  console.log(`Listo: mensajes de ${n} preguntas actualizados en «${programa.nombre}».`);
+  if (sinPregunta) console.log(`${sinPregunta} filas del Excel no tienen pregunta equivalente en la base (revisa códigos y orden).`);
+  process.exit(0);
+}
+
 if (existente) {
-  if (!args.reemplazar) { console.error(`Ya existe «${programa.nombre}». Usa --reemplazar para sustituirlo.`); process.exit(1); }
+  if (!args.reemplazar) { console.error(`Ya existe «${programa.nombre}». Usa --reemplazar para sustituirlo, o --actualizar-mensajes para sólo refrescar la retroalimentación.`); process.exit(1); }
   const [qs] = await pool.query("SELECT id FROM cuestionarios WHERE codigo LIKE ?", [`${PREF}-%`]);
   if (qs.length) {
-    const [[r]] = await pool.query(`SELECT COUNT(*) AS n FROM respuestas WHERE cuestionario_id IN (${qs.map(() => "?").join(",")})`, qs.map((q) => q.id));
-    if (r.n) { console.error("Hay respuestas de colaboradores en este programa; no se reemplaza."); process.exit(1); }
+    const marcas = qs.map(() => "?").join(","), ids = qs.map((q) => q.id);
+    const [[r]] = await pool.query(
+      `SELECT (SELECT COUNT(*) FROM respuestas WHERE cuestionario_id IN (${marcas}))
+            + (SELECT COUNT(*) FROM intentos_reactivo WHERE cuestionario_id IN (${marcas}))
+            + (SELECT COUNT(*) FROM respuestas_abiertas WHERE cuestionario_id IN (${marcas})) AS n`, [...ids, ...ids, ...ids]);
+    if (r.n) { console.error("Hay respuestas de colaboradores en este programa; no se reemplaza. Para sólo refrescar la retroalimentación usa --actualizar-mensajes."); process.exit(1); }
   }
   await pool.query("DELETE FROM programas WHERE id = ?", [existente.id]);
   await pool.query("DELETE FROM cuestionarios WHERE codigo LIKE ?", [`${PREF}-%`]);
@@ -175,8 +212,11 @@ async function crearCuestionario(con, codigo, nombre, tipo, lista) {
   const id = crypto.randomUUID();
   await con.query("INSERT INTO cuestionarios (id, codigo, nombre, tipo, instrucciones) VALUES (?, ?, ?, ?, NULL)", [id, codigo, nombre, tipo]);
   for (const r of lista) {
-    await con.query("INSERT INTO reactivos (id, cuestionario_id, orden, tipo, texto, opciones, correcta, dimension) VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?)",
-      [id, r.orden, r.tipo, r.texto, r.opciones ? JSON.stringify(r.opciones) : null, r.correcta, r.dimension]);
+    await con.query(
+      `INSERT INTO reactivos (id, cuestionario_id, orden, tipo, texto, opciones, correcta, dimension, msg_acierto, msg_error, msg_opciones)
+       VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, r.orden, r.tipo, r.texto, r.opciones ? JSON.stringify(r.opciones) : null, r.correcta, r.dimension,
+       r.msg_acierto, r.msg_error, r.msg_opciones ? JSON.stringify(r.msg_opciones) : null]);
   }
   return id;
 }

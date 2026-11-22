@@ -331,8 +331,41 @@ test("completar_modulo y evaluaciones: sólo módulos asignados al área del col
     if (/evaluacion_id = \?/.test(s)) return [[{ 1: 1 }], []];       // la evaluación sí es del módulo…
     return [[], []]; };                                              // …pero el módulo no está asignado
   const e = await rpc(colabArea, "enviar_respuestas", { p_cuestionario: QID, p_valores: { r1: 4 }, p_modulo: MOD });
-  assert.equal(e.codigo, 403);
-  assert.ok(!sql.some((x) => /INSERT INTO respuestas/.test(x.s)), "no guarda la respuesta");
+  assert.equal(e.codigo, 400, "las evaluaciones de módulo ya no se envían completas");
+  assert.match(e.cuerpo.error.message, /pregunta por pregunta/);
+  assert.ok(!sql.some((x) => /INSERT INTO respuestas|INSERT IGNORE INTO avance/.test(x.s)), "no guarda la respuesta ni el avance");
+});
+
+test("responder_reactivo: módulo no asignado o fuera de orden se rechaza sin registrar intentos", async () => {
+  reiniciar(); simular();
+  conexion.query = async (s, p) => { sql.push({ s, p }); return [[], []]; };   // el módulo no está en su ruta
+  const r = await rpc(colabArea, "responder_reactivo", { p_modulo: MOD, p_reactivo: QID, p_valor: 0 });
+  assert.equal(r.codigo, 403);
+  assert.ok(!sql.some((x) => /INSERT INTO intentos_reactivo|INSERT IGNORE INTO avance/.test(x.s)));
+  reiniciar();
+  assert.equal((await rpc(colabArea, "responder_reactivo", { p_modulo: "x", p_reactivo: QID, p_valor: 0 })).codigo, 400);
+  assert.equal(sql.length, 0, "valida antes de consultar");
+});
+
+test("retroalimentación, intentos y respuestas abiertas no se leen ni escriben por la API de datos", async () => {
+  reiniciar();
+  for (const col of ["msg_acierto", "msg_error", "msg_opciones"])
+    assert.equal((await db(colab, { tabla: "reactivos", op: "select", columnas: `id,${col}` })).codigo, 403, col);
+  for (const tabla of ["intentos_reactivo", "respuestas_abiertas"]) {
+    assert.notEqual((await db(colab, { tabla, op: "insert", valores: { perfil_id: colab.id } })).codigo, 200, tabla);
+    assert.notEqual((await db(consultor, { tabla, op: "update", valores: { texto: "x" }, filtros: [["id", "eq", OTRO]] })).codigo, 200, tabla);
+  }
+  assert.equal(sql.length, 0);
+  await db(colab, { tabla: "intentos_reactivo", op: "select", columnas: "*" });
+  assert.ok(sql[0].p.includes(colab.id), "el colaborador sólo lee sus intentos");
+});
+
+test("calificar respuestas abiertas: sólo superadmin o consultor de la empresa", async () => {
+  reiniciar([{ empresa_id: OTRO }]);
+  for (const u of [colab, editor]) assert.equal((await rpc(u, "calificar_abierta", { p_id: OTRO, p_calificacion: "aprobada" })).codigo, 403);
+  assert.ok(!sql.some((x) => /UPDATE respuestas_abiertas/.test(x.s)));
+  assert.equal((await rpc(admin, "calificar_abierta", { p_id: OTRO, p_calificacion: "regular" })).codigo, 400);
+  for (const u of [colab, editor]) assert.equal((await rpc(u, "abiertas_empresa", { p_empresa: E1 })).codigo, 403);
 });
 
 test("archivos: el colaborador sólo firma archivos de sus módulos o recursos visibles", async () => {
@@ -340,7 +373,6 @@ test("archivos: el colaborador sólo firma archivos de sus módulos o recursos v
   assert.equal(await puedeVerContenido(editor, "programas/x/modulo-1/video.mp4"), true);
   assert.equal(sql.length, 0, "el staff no necesita consulta");
   assert.equal(await puedeVerContenido(colabArea, "programas/x/modulo-1/video.mp4"), false);
-  assert.match(sql[0].s, /empresa_programa_modulos/);
-  assert.match(sql[0].s, /FROM recursos/);
-  assert.ok(sql[0].p.includes(AREA));
+  assert.ok(sql.some((x) => /FROM recursos/.test(x.s) && x.p.includes(AREA)));
+  assert.ok(sql.some((x) => /empresa_programa_modulos/.test(x.s) && x.p.includes(AREA)));
 });

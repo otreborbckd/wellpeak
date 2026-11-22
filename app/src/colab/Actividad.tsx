@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, mensajeError, urlArchivo } from "../lib/api";
 import { useSesion } from "../lib/sesion";
 import { construirRuta, useColab } from "../lib/ruta";
 import { AVISO_CONFIDENCIALIDAD, MENSAJE_ESCUCHAMOS_DEFAULT } from "../lib/textos";
-import { TIPOS_CUESTIONARIO, type Cuestionario, type Reactivo, type Valores } from "../lib/tipos";
+import { TIPOS_CUESTIONARIO, type Cuestionario, type Modulo, type Reactivo, type Valores } from "../lib/tipos";
 import { AppHead, ArchivoLink, Cargando, Icono, Pantalla } from "../ui/comun";
 import { useIrAPaso } from "./Principal";
 
@@ -37,7 +37,32 @@ export function Aviso() {
 export function CuestionarioPantalla() {
   const { qid } = useParams();
   const [sp] = useSearchParams();
-  const modulo = sp.get("modulo");
+  const { datos } = useColab();
+  const ruta = useMemo(() => (datos ? construirRuta(datos) : null), [datos]);
+  if (!datos || !ruta || !qid) return <Cargando />;
+  // Evaluación de módulo: pregunta por pregunta, reintentando hasta acertar
+  const modulo = datos.modulos.find((m) => m.evaluacion_id === qid);
+  if (modulo) return <EvaluacionModulo key={modulo.id} modulo={modulo} />;
+  // Diagnóstico, punto de partida y eventos: respetan el orden de la ruta
+  const evento = sp.get("evento");
+  const paso = ruta.pasos.find((p) => p.cuestionarioId === qid && (!evento || p.eventoId === evento));
+  if (paso?.estado === "bloqueado") return <PasoBloqueado />;
+  return <CuestionarioGeneral />;
+}
+
+function PasoBloqueado({ texto = "Completa los pasos anteriores de tu ruta para continuar." }: { texto?: string }) {
+  const { datos } = useColab();
+  const nav = useNavigate();
+  return (
+    <Pantalla head={<AppHead atras titulo="Paso bloqueado" empresa={datos?.empresa} />}>
+      <div className="a-stack"><div className="a-err">{texto}</div><button className="a-btn" onClick={() => nav("/")}>Ir al inicio</button></div>
+    </Pantalla>
+  );
+}
+
+function CuestionarioGeneral() {
+  const { qid } = useParams();
+  const [sp] = useSearchParams();
   const evento = sp.get("evento");
   const { perfil } = useSesion();
   const { datos, recargar } = useColab();
@@ -73,6 +98,7 @@ export function CuestionarioPantalla() {
   }
 
   if (!q || !rs.length || !datos) return <Cargando />;
+  if (q.tipo === "modulo") return <PasoBloqueado texto="Esta evaluación no está disponible para tu área." />;
   const r = rs[idx];
   const v = val[r.id];
   const n = rs.length;
@@ -84,7 +110,7 @@ export function CuestionarioPantalla() {
     if (idx < n - 1) { setIdx(idx + 1); guardar(idx + 1, val); return; }
     setEnviando(true);
     const limpio = Object.fromEntries(Object.entries(val).filter(([, x]) => x !== ""));
-    const { error } = await api.rpc("enviar_respuestas", { p_cuestionario: q!.id, p_valores: limpio, p_modulo: modulo, p_evento: evento });
+    const { error } = await api.rpc("enviar_respuestas", { p_cuestionario: q!.id, p_valores: limpio, p_evento: evento });
     setEnviando(false);
     if (error) return setErr(mensajeError(error));
     await recargar();
@@ -124,7 +150,157 @@ export function CuestionarioPantalla() {
   );
 }
 
-interface Retro { reactivo_id: string; orden: number; tipo: string; texto: string; opciones: string[] | null; correcta: number | null; mi_respuesta: number | string | null }
+// ---------- Evaluación de módulo: pregunta por pregunta ----------
+// Opción múltiple: si falla, se le indica y reintenta; al acertar ve la explicación y puede pasar a la siguiente.
+// Cada intento lo registra el servidor (intentos_reactivo). Las abiertas se guardan para que las califique un administrador.
+interface EstadoReactivo { reactivo_id: string; resuelta: boolean; intentos: number; falladas: number[]; opcion: number | null; mensaje: string | null; texto: string | null }
+interface EstadoEvaluacion { cuestionario_id: string; estado: "hecho" | "siguiente" | "bloqueado" | null; reactivos: EstadoReactivo[] }
+interface Calificado { correcta: boolean | null; intento: number | null; mensaje: string | null; completado: boolean }
+
+function EvaluacionModulo({ modulo }: { modulo: Modulo }) {
+  const { datos, recargar } = useColab();
+  const nav = useNavigate();
+  const qid = modulo.evaluacion_id!;
+  const [rs, setRs] = useState<Reactivo[]>([]);
+  const [est, setEst] = useState<Map<string, EstadoReactivo>>(new Map());
+  const [estado, setEstado] = useState<EstadoEvaluacion["estado"]>(null);
+  const [cargado, setCargado] = useState(false);
+  const [idx, setIdx] = useState(0);
+  const [sel, setSel] = useState<number | null>(null);
+  const [txt, setTxt] = useState("");
+  const [fallo, setFallo] = useState<string | null | undefined>(undefined);   // mensaje del último intento fallido
+  const [err, setErr] = useState<string | null>(null);
+  const [enviando, setEnviando] = useState(false);
+  const [completado, setCompletado] = useState(false);
+
+  function irA(k: number, lista = rs, mapa = est) {
+    const e = lista[k] ? mapa.get(lista[k].id) : undefined;
+    setIdx(k); setFallo(undefined); setErr(null);
+    setSel(e?.resuelta ? e.opcion : null);
+    setTxt(e?.texto ?? "");
+  }
+
+  useEffect(() => {
+    (async () => {
+      const [r, e] = await Promise.all([
+        api.from("reactivos").select("id,cuestionario_id,orden,tipo,texto,opciones,dimension").eq("cuestionario_id", qid).order("orden"),
+        api.rpc("estado_evaluacion", { p_modulo: modulo.id }),
+      ]);
+      if (e.error) { setErr(mensajeError(e.error)); setCargado(true); return; }
+      const ev = e.data as EstadoEvaluacion;
+      const lista = (r.data as Reactivo[]) ?? [];
+      const mapa = new Map(ev.reactivos.map((x) => [x.reactivo_id, x]));
+      setRs(lista); setEst(mapa); setEstado(ev.estado);
+      const k = lista.findIndex((x) => !mapa.get(x.id)?.resuelta);
+      irA(k < 0 ? Math.max(lista.length - 1, 0) : k, lista, mapa);
+      setCargado(true);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qid, modulo.id]);
+
+  if (!datos || !cargado) return <Cargando />;
+  if (estado === "hecho") return <Navigate to={`/resultado/${qid}`} replace />;
+  if (estado !== "siguiente") return <PasoBloqueado texto={err ?? "Termina el módulo anterior para abrir esta evaluación."} />;
+  if (!rs.length) return <PasoBloqueado texto="Esta evaluación aún no tiene preguntas." />;
+
+  const r = rs[idx];
+  const e = est.get(r.id);
+  const resuelta = !!e?.resuelta;
+  const n = rs.length;
+  const hechas = rs.filter((x) => est.get(x.id)?.resuelta).length;
+  const ultima = idx === n - 1;
+
+  async function comprobar() {
+    const valor = r.tipo === "abierta" ? txt.trim() : sel;
+    if (valor == null || valor === "") return;
+    setEnviando(true); setErr(null);
+    const { data, error } = await api.rpc("responder_reactivo", { p_modulo: modulo.id, p_reactivo: r.id, p_valor: valor });
+    setEnviando(false);
+    if (error) return setErr(mensajeError(error));
+    const res = data as Calificado;
+    const previo: EstadoReactivo = e ?? { reactivo_id: r.id, resuelta: false, intentos: 0, falladas: [], opcion: null, mensaje: null, texto: null };
+    const fallida = res.correcta === false;
+    const nuevo: EstadoReactivo = {
+      ...previo,
+      resuelta: !fallida,
+      intentos: res.intento ?? previo.intentos,
+      falladas: fallida ? [...previo.falladas, sel!] : previo.falladas,
+      opcion: r.tipo === "multiple" && !fallida ? sel : previo.opcion,
+      mensaje: r.tipo === "multiple" && !fallida ? res.mensaje : previo.mensaje,
+      texto: r.tipo === "multiple" ? null : String(valor),
+    };
+    setEst(new Map(est).set(r.id, nuevo));
+    if (fallida) { setFallo(res.mensaje); setSel(null); } else setFallo(undefined);
+    if (res.completado) { setCompletado(true); await recargar(); }
+  }
+  function avanzar() {
+    if (!ultima) return irA(idx + 1);
+    if (completado || hechas === n) nav(`/resultado/${qid}`, { replace: true });
+  }
+
+  return (
+    <Pantalla head={<AppHead atras titulo={`Módulo ${modulo.orden} · Evaluación`} empresa={datos.empresa} />}>
+      <div>
+        <div className="a-eyebrow" style={{ marginTop: 6 }}>{modulo.titulo}</div>
+        <div className="q-top"><span>Pregunta <b className="num">{idx + 1}</b> de <b className="num">{n}</b></span><span className="num">{Math.round((hechas / n) * 100)}%</span></div>
+        <div className="a-prog"><i style={{ width: `${Math.round((hechas / n) * 100)}%` }} /></div>
+        <p className="q-text">{r.texto}</p>
+
+        {r.tipo === "multiple" && (
+          <div className="a-stack" style={{ gap: 10 }}>
+            {(r.opciones ?? []).map((o, k) => {
+              const mal = e?.falladas.includes(k), bien = resuelta && e?.opcion === k;
+              return <button key={k} className={`opt${mal ? " mal" : ""}${bien ? " bien" : ""}`} aria-pressed={!resuelta && sel === k}
+                disabled={resuelta || mal || enviando} onClick={() => { setSel(k); setFallo(undefined); }}>
+                <i />{o}{mal && <span className="sr-only"> (incorrecta)</span>}{bien && <span className="sr-only"> (correcta)</span>}</button>;
+            })}
+          </div>
+        )}
+        {r.tipo === "likert" && <>
+          <div className="likert" role="group" aria-label="Escala del 1 al 5">
+            {[1, 2, 3, 4, 5].map((k) => <button key={k} aria-pressed={(resuelta ? Number(e?.texto) : sel) === k} disabled={resuelta} onClick={() => setSel(k)}>{k}</button>)}
+          </div>
+          <div className="lk-lbl"><span>En desacuerdo</span><span>Muy de acuerdo</span></div>
+        </>}
+        {r.tipo === "abierta" && (
+          <textarea className="a-in" rows={5} style={{ minHeight: 140 }} placeholder="Escribe tu respuesta." maxLength={5000}
+            value={txt} readOnly={resuelta} onChange={(x) => setTxt(x.target.value)} />
+        )}
+
+        <div aria-live="polite">
+          {fallo !== undefined && (
+            <div className="a-err" style={{ marginTop: 16 }}><b>Respuesta incorrecta.</b> {fallo ?? ""}
+              <div style={{ marginTop: 6 }}>Elige otra opción e inténtalo de nuevo.</div></div>
+          )}
+          {resuelta && r.tipo === "multiple" && (
+            <div className="a-ok" style={{ marginTop: 16 }}>{e?.mensaje || "¡Correcto!"}
+              {e && e.intentos > 1 && <div style={{ marginTop: 6, opacity: 0.8 }}>Lo lograste en {e.intentos} intentos.</div>}</div>
+          )}
+          {resuelta && r.tipo === "abierta" && <div className="a-ok" style={{ marginTop: 16 }}>Tu respuesta se guardó. Un administrador la revisará.</div>}
+        </div>
+        {err && <div className="a-err" role="alert" style={{ marginTop: 16 }}>{err}</div>}
+
+        <div style={{ display: "flex", gap: 10, marginTop: 26 }}>
+          {idx > 0 && <button className="a-btn sec" style={{ width: "40%" }} onClick={() => irA(idx - 1)}>Anterior</button>}
+          {!resuelta ? (
+            <button className="a-btn" disabled={enviando || (r.tipo === "abierta" ? !txt.trim() : sel == null)} onClick={comprobar}>
+              {enviando ? "Revisando…" : r.tipo === "multiple" ? "Comprobar" : "Guardar respuesta"}</button>
+          ) : (
+            <button className="a-btn" disabled={ultima && !(completado || hechas === n)} onClick={avanzar}>
+              {ultima ? "Terminar módulo" : "Siguiente pregunta"}</button>
+          )}
+        </div>
+        <p className="lock-note" style={{ marginTop: 14 }}>{Icono.candado}<span>Avanzas a la siguiente pregunta al responder correctamente. Tu progreso se guarda en cada pregunta.</span></p>
+      </div>
+    </Pantalla>
+  );
+}
+
+interface Retro {
+  reactivo_id: string; orden: number; tipo: string; texto: string; opciones: string[] | null; correcta: number | null;
+  mi_respuesta: number | string | null; msg_acierto: string | null; intentos: number;
+  calificacion: "aprobada" | "no_aprobada" | null; comentario: string | null;
+}
 
 export function Resultado() {
   const { qid } = useParams();
@@ -141,13 +317,28 @@ export function Resultado() {
   let cuerpo;
   if (q.tipo === "modulo") {
     const mc = (retro ?? []).filter((x) => x.tipo === "multiple" && x.correcta != null);
-    const ok = mc.filter((x) => x.mi_respuesta === x.correcta).length;
+    // Con intentos registrados: nueva regla (se reintenta hasta acertar). Sin intentos: evaluación respondida antes del cambio.
+    const nueva = mc.some((x) => x.intentos > 0);
+    const primera = mc.filter((x) => (nueva ? x.intentos === 1 : x.mi_respuesta === x.correcta)).length;
+    const abiertas = (retro ?? []).filter((x) => x.tipo === "abierta");
     cuerpo = <>
       <div className="a-card a-stack" style={{ textAlign: "center" }}><div className="a-eyebrow">Módulo completado</div>
-        <div style={{ font: "500 44px var(--fm)", color: "var(--a-gold)" }}>{ok}/{mc.length}</div><p className="a-sub">respuestas correctas</p></div>
+        <div style={{ font: "500 44px var(--fm)", color: "var(--a-gold)" }}>{primera}/{mc.length}</div>
+        <p className="a-sub">{nueva ? "respuestas acertadas al primer intento" : "respuestas correctas"}</p></div>
       <div className="a-stack" style={{ gap: 10 }}>{mc.map((x) => (
-        <div key={x.reactivo_id} className="a-card" style={{ padding: 12, fontSize: 14 }}><b>{x.mi_respuesta === x.correcta ? "✓ " : "✗ "}{x.texto}</b>
-          <div className="a-sub" style={{ fontSize: 13, marginTop: 4 }}>Respuesta correcta: {x.opciones?.[x.correcta!]}</div></div>
+        <div key={x.reactivo_id} className="a-card" style={{ padding: 12, fontSize: 14 }}>
+          <b>{nueva || x.mi_respuesta === x.correcta ? "✓ " : "✗ "}{x.texto}</b>
+          <div className="a-sub" style={{ fontSize: 13, marginTop: 4 }}>Respuesta correcta: {x.opciones?.[x.correcta!]}
+            {nueva && <> · {x.intentos === 1 ? "al primer intento" : `${x.intentos} intentos`}</>}</div>
+          {x.msg_acierto && <div className="a-sub" style={{ fontSize: 13, marginTop: 6, color: "var(--a-ink2)" }}>{x.msg_acierto}</div>}
+        </div>
+      ))}
+      {abiertas.map((x) => (
+        <div key={x.reactivo_id} className="a-card" style={{ padding: 12, fontSize: 14 }}><b>{x.texto}</b>
+          <div className="a-sub" style={{ fontSize: 13, marginTop: 4, whiteSpace: "pre-line" }}>{String(x.mi_respuesta ?? "")}</div>
+          <div style={{ marginTop: 6, fontSize: 13 }}>{x.calificacion === "aprobada" ? "✓ Revisada: aprobada" : x.calificacion === "no_aprobada" ? "Revisada: no aprobada" : "Pendiente de revisión"}</div>
+          {x.comentario && <div className="a-sub" style={{ fontSize: 13, marginTop: 4 }}>{x.comentario}</div>}
+        </div>
       ))}</div>
     </>;
   } else if (q.tipo === "clima") {
@@ -211,7 +402,7 @@ export function ModuloPantalla() {
             </div>
           )}
           {evaluacion ? (
-            <button className="a-btn" onClick={() => nav(hecho ? `/resultado/${evaluacion.id}` : `/cuestionario/${evaluacion.id}?modulo=${m.id}`)}>
+            <button className="a-btn" onClick={() => nav(hecho ? `/resultado/${evaluacion.id}` : `/cuestionario/${evaluacion.id}`)}>
               {hecho ? "Ver resultado de la evaluación" : "Evaluación del módulo"}
             </button>
           ) : !hecho && <button className="a-btn" onClick={sinEvaluacion}>Marcar como visto</button>}

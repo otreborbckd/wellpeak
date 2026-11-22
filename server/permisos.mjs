@@ -2,6 +2,7 @@
 // Cada regla devuelve un fragmento SQL { sql, params } que se agrega al WHERE de la consulta,
 // de modo que la base de datos sólo entrega (o modifica) las filas que el usuario puede ver.
 import { pool } from "./db.mjs";
+import { estadoPaso } from "./ruta.mjs";
 
 export const T = { sql: "1=1", params: [] };   // permitido
 export const F = { sql: "1=0", params: [] };   // denegado
@@ -71,15 +72,19 @@ const empresaPropiaOStaff = (col) => (u) => o(igual(col, miEmpresa(u)), staffDe(
 
 const porEmpresaAnalista = { empresa_id: (u, lit) => analistaDe(u, lit) };
 
-/** ¿Puede abrir este archivo del contenido? El staff, todo; el colaborador, sólo los de sus módulos y recursos visibles. */
+/**
+ * ¿Puede abrir este archivo del contenido? El staff, todo. El colaborador, los recursos visibles y los archivos
+ * de sus módulos ya terminados o del que sigue en su ruta (no los de módulos bloqueados).
+ */
 export async function puedeVerContenido(u, ruta) {
   if (esStaff(u)) return true;
-  const m = TABLAS.modulos.leer(u), r = TABLAS.recursos.leer(u);
-  const [f] = await pool.query(
-    `SELECT 1 AS ok FROM modulos WHERE (video_path = ? OR pdf_path = ?) AND ${m.sql}
-     UNION ALL SELECT 1 FROM recursos WHERE path = ? AND ${r.sql} LIMIT 1`,
-    [ruta, ruta, ...m.params, ruta, ...r.params]);
-  return f.length > 0;
+  const r = TABLAS.recursos.leer(u);
+  const [rec] = await pool.query(`SELECT 1 AS ok FROM recursos WHERE path = ? AND ${r.sql} LIMIT 1`, [ruta, ...r.params]);
+  if (rec.length) return true;
+  const m = TABLAS.modulos.leer(u);
+  const [mods] = await pool.query(`SELECT id FROM modulos WHERE (video_path = ? OR pdf_path = ?) AND ${m.sql}`, [ruta, ruta, ...m.params]);
+  for (const x of mods) if (["hecho", "siguiente"].includes(await estadoPaso(u, "modulo", x.id))) return true;
+  return false;
 }
 
 // ---------- Tablas expuestas por /api/db ----------
@@ -93,11 +98,12 @@ export const TABLAS = {
     leer: () => T, insertar: editarContenido, actualizar: editarContenido, borrar: editarContenido,
   },
   reactivos: {
-    cols: ["id", "cuestionario_id", "orden", "tipo", "texto", "opciones", "correcta", "dimension"],
-    // La respuesta correcta nunca sale por esta vía; el staff la lee con la función reactivos_completos.
+    cols: ["id", "cuestionario_id", "orden", "tipo", "texto", "opciones", "correcta", "dimension", "msg_acierto", "msg_error", "msg_opciones"],
+    // La respuesta correcta y los mensajes de retroalimentación (delatan la respuesta) nunca salen por esta vía:
+    // el colaborador los recibe de responder_reactivo al comprobar cada opción; el staff, con reactivos_completos.
     leerCols: ["id", "cuestionario_id", "orden", "tipo", "texto", "opciones", "dimension"],
-    escribibles: () => ["cuestionario_id", "orden", "tipo", "texto", "opciones", "correcta", "dimension"],
-    json: ["opciones"],
+    escribibles: () => ["cuestionario_id", "orden", "tipo", "texto", "opciones", "correcta", "dimension", "msg_acierto", "msg_error", "msg_opciones"],
+    json: ["opciones", "msg_opciones"],
     leer: () => T, insertar: editarContenido, actualizar: editarContenido, borrar: editarContenido,
   },
   programas: {
@@ -207,6 +213,20 @@ export const TABLAS = {
     insertar: () => T, porFila: { perfil_id: (u, lit) => crudo(`${lit} = ?`, [u.id]) },
     actualizar: (u) => igual("perfil_id", u.id),
     borrar: (u) => igual("perfil_id", u.id),
+  },
+  intentos_reactivo: {   // sólo lectura: se escribe con responder_reactivo
+    cols: ["id", "perfil_id", "reactivo_id", "cuestionario_id", "modulo_id", "empresa_id", "area_id", "intento", "opcion", "correcta", "created_at"],
+    escribibles: () => [],
+    bool: ["correcta"],
+    leer: (u) => o(igual("perfil_id", u.id), y(crudo("empresa_id IS NOT NULL"), analistaDe(u, "empresa_id"))),
+    insertar: () => null, actualizar: () => null, borrar: () => null,
+  },
+  respuestas_abiertas: {   // sólo lectura: se escribe con responder_reactivo y calificar_abierta
+    cols: ["id", "perfil_id", "reactivo_id", "cuestionario_id", "modulo_id", "empresa_id", "area_id", "texto",
+           "calificacion", "comentario", "calificado_por", "calificado_at", "created_at"],
+    escribibles: () => [],
+    leer: (u) => o(igual("perfil_id", u.id), y(crudo("empresa_id IS NOT NULL"), analistaDe(u, "empresa_id"))),
+    insertar: () => null, actualizar: () => null, borrar: () => null,
   },
   avance: {       // sólo lectura: se escribe con enviar_respuestas / completar_modulo
     cols: ["perfil_id", "modulo_id", "estado", "completado_at"],

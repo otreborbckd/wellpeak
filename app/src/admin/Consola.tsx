@@ -15,7 +15,10 @@ const MENU: { grupo: string; items: { to: string; l: string; roles: Rol[] }[] }[
     { to: "/admin/colaboradores", l: "Usuarios de la app", roles: ["superadmin", "consultor"] },
   ] },
   { grupo: "Contenido", items: [{ to: "/admin/contenido", l: "Programas y cuestionarios", roles: ["superadmin", "consultor", "editor"] }] },
-  { grupo: "Evaluación", items: [{ to: "/admin/resultados", l: "Resultados", roles: ["superadmin", "consultor"] }] },
+  { grupo: "Evaluación", items: [
+    { to: "/admin/resultados", l: "Resultados", roles: ["superadmin", "consultor"] },
+    { to: "/admin/abiertas", l: "Respuestas abiertas", roles: ["superadmin", "consultor"] },
+  ] },
   { grupo: "Proyecto", items: [{ to: "/admin/equipo", l: "Usuarios del proyecto", roles: ["superadmin"] }] },
 ];
 
