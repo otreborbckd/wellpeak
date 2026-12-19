@@ -4,6 +4,10 @@ import { esStaff, puedeEditarContenido, esAnalistaDe, moduloAsignado } from "./p
 import { estadoPaso } from "./ruta.mjs";
 import { calcularResultados, calcularComentarios, UMBRAL_CONFIDENCIALIDAD } from "./agregados.mjs";
 
+// Versión vigente del aviso de privacidad. Al cambiarla, a todos los colaboradores se les pedirá
+// aceptar de nuevo al entrar. Debe coincidir con AVISO_VERSION en app/src/lib/textos.ts.
+const AVISO_VERSION = "2026-12-16";
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const uuid = (v, campo = "id") => { if (!UUID.test(String(v ?? ""))) throw new ErrorNegocio(`${campo} no válido`); return v; };
 const uuidOpc = (v, campo) => (v == null ? null : uuid(v, campo));
@@ -21,8 +25,9 @@ async function empresa_por_codigo({ p_codigo }) {
 
 // ---------- Colaborador ----------
 async function aceptar_aviso(_a, u) {
-  await pool.query("UPDATE perfiles SET aviso_aceptado_at = NOW(3) WHERE id = ? AND aviso_aceptado_at IS NULL", [u.id]);
-  return null;
+  // Guarda la fecha y la versión aceptada. Al re-aceptar una versión nueva se actualizan ambas.
+  await pool.query("UPDATE perfiles SET aviso_aceptado_at = NOW(3), aviso_version = ? WHERE id = ?", [AVISO_VERSION, u.id]);
+  return { version: AVISO_VERSION };
 }
 
 async function enviar_respuestas({ p_cuestionario, p_valores, p_modulo = null, p_evento = null }, u) {

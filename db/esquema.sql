@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS perfiles (
   puesto            VARCHAR(255),
   estado            ENUM('Activo','Invitado','Suspendido') NOT NULL DEFAULT 'Activo',
   aviso_aceptado_at DATETIME(3),
+  aviso_version     VARCHAR(20),                      -- versión del aviso de privacidad aceptada (p. ej. 2026-12-16)
   created_at        DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   KEY (empresa_id, area_id),
   FOREIGN KEY (id)         REFERENCES usuarios(id) ON DELETE CASCADE,
@@ -304,6 +305,12 @@ CREATE TABLE IF NOT EXISTS respuestas_abiertas (
 SET @falta = (SELECT COUNT(*) = 0 FROM information_schema.columns
                WHERE table_schema = DATABASE() AND table_name = 'reactivos' AND column_name = 'msg_acierto');
 SET @sql = IF(@falta, 'ALTER TABLE reactivos ADD COLUMN msg_acierto TEXT, ADD COLUMN msg_error TEXT, ADD COLUMN msg_opciones JSON', 'DO 0');
+PREPARE paso FROM @sql; EXECUTE paso; DEALLOCATE PREPARE paso;
+
+-- ---------- Migración: versión del aviso de privacidad aceptada (bases creadas antes) ----------
+SET @falta = (SELECT COUNT(*) = 0 FROM information_schema.columns
+               WHERE table_schema = DATABASE() AND table_name = 'perfiles' AND column_name = 'aviso_version');
+SET @sql = IF(@falta, 'ALTER TABLE perfiles ADD COLUMN aviso_version VARCHAR(20) AFTER aviso_aceptado_at', 'DO 0');
 PREPARE paso FROM @sql; EXECUTE paso; DEALLOCATE PREPARE paso;
 
 -- ---------- Migración: curso único por empresa → cursos por área ----------

@@ -3,7 +3,8 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { esStaff, useSesion } from "./lib/sesion";
 import { ColabProvider } from "./lib/ruta";
 import { Cargando } from "./ui/comun";
-import { AvisoPrivacidad, Entrar, Instalar, NuevaContrasena, Recuperar, Registro } from "./colab/Acceso";
+import { AceptarAviso, AvisoPrivacidad, Entrar, Instalar, NuevaContrasena, Recuperar, Registro } from "./colab/Acceso";
+import { AVISO_VERSION } from "./lib/textos";
 import { Evaluaciones, Inicio, Perfil, Recursos, Reporte, Ruta } from "./colab/Principal";
 import { Aviso, CuestionarioPantalla, ModuloPantalla, Resultado } from "./colab/Actividad";
 import { ConsolaLayout } from "./admin/Consola";
@@ -31,6 +32,8 @@ function ConSesion({ children }: { children: ReactNode }) {
   if (perfil.estado === "Suspendido") return <Mensaje titulo="Acceso restringido" texto="Tu cuenta está suspendida. Contacta a Recursos Humanos o a soporte de WellPeak." />;
   if (esStaff(perfil)) return <Navigate to="/admin" replace />;
   if (!perfil.empresa_id) return <Mensaje titulo="Cuenta sin empresa" texto="Tu cuenta aún no está vinculada a una empresa. Regístrate con el código de tu empresa o pide a Recursos Humanos una invitación." />;
+  // Re-consentimiento: pedir aceptar la versión vigente del aviso de privacidad al entrar.
+  if (perfil.aviso_version !== AVISO_VERSION && loc.pathname !== "/aceptar-aviso") return <Navigate to="/aceptar-aviso" replace />;
   return <ColabProvider>{children}</ColabProvider>;
 }
 
@@ -58,6 +61,7 @@ export default function App() {
       <Route path="/instalar" element={<Instalar />} />
       <Route path="/aviso-de-privacidad" element={<AvisoPrivacidad />} />
 
+      <Route path="/aceptar-aviso" element={colab(<AceptarAviso />)} />
       <Route path="/" element={colab(<Inicio />)} />
       <Route path="/ruta" element={colab(<Ruta />)} />
       <Route path="/evaluaciones" element={colab(<Evaluaciones />)} />

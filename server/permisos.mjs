@@ -173,7 +173,7 @@ export const TABLAS = {
     borrar: (u) => analistaDe(u, "empresa_id"),
   },
   perfiles: {
-    cols: ["id", "rol", "nombre", "apellido", "correo", "empresa_id", "area_id", "puesto", "estado", "aviso_aceptado_at", "created_at"],
+    cols: ["id", "rol", "nombre", "apellido", "correo", "empresa_id", "area_id", "puesto", "estado", "aviso_aceptado_at", "aviso_version", "created_at"],
     // Sólo el superadmin cambia roles y empresa; los consultores gestionan a los colaboradores de sus empresas.
     escribibles: (u) => (esSuper(u) ? ["rol", "nombre", "apellido", "empresa_id", "area_id", "puesto", "estado"]
                                     : ["nombre", "apellido", "puesto", "estado", "area_id"]),

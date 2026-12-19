@@ -13,6 +13,7 @@ export interface Perfil {
   puesto: string | null;
   estado: "Activo" | "Invitado" | "Suspendido";
   aviso_aceptado_at: string | null;
+  aviso_version: string | null;
 }
 
 export interface Empresa {

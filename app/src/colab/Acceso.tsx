@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, mensajeError } from "../lib/api";
 import { useSesion } from "../lib/sesion";
-import { AVISO_PRIVACIDAD_URL } from "../lib/textos";
+import { AVISO_PDF_URL, AVISO_PRIVACIDAD, AVISO_PRIVACIDAD_INTRO, AVISO_PRIVACIDAD_URL, AVISO_PULSE_CORTO, AVISO_VERSION_LABEL } from "../lib/textos";
 import { AppHead, Icono, LOGO_WELLPEAK, OrgBadge, Pantalla } from "../ui/comun";
 
 const Marca = () => (
@@ -99,6 +99,7 @@ export function Registro() {
             <label className="a-lbl">Correo<input className="a-in" type="email" value={f.correo} onChange={(e) => setF({ ...f, correo: e.target.value })} autoComplete="email" /></label>
             <label className="a-lbl">Área<select className="a-in" value={f.area} onChange={(e) => setF({ ...f, area: e.target.value })}>{emp.areas.map((a) => <option key={a.id} value={a.id}>{a.nombre}</option>)}</select></label>
             <label className="a-lbl">Contraseña (mínimo 8 caracteres)<input className="a-in" type="password" autoComplete="new-password" value={f.pass} onChange={(e) => setF({ ...f, pass: e.target.value })} /></label>
+            <p className="a-sub" style={{ fontSize: 12, lineHeight: 1.5, margin: 0 }}>{AVISO_PULSE_CORTO}</p>
             <label className="lock-note" style={{ fontSize: 13 }}><input type="checkbox" checked={f.ok} onChange={(e) => setF({ ...f, ok: e.target.checked })} /> <span>Acepto el <Link className="a-link inline" to={AVISO_PRIVACIDAD_URL}>aviso de privacidad</Link> y entiendo que mis respuestas son confidenciales.</span></label>
             <button className="a-btn" type="submit" disabled={enviando}>{enviando ? "Creando…" : "Crear mi cuenta"}</button>
           </form>
@@ -199,13 +200,57 @@ export function Instalar() {
   );
 }
 
+/** Texto íntegro del aviso de privacidad (cubre el sitio y la app). */
+function AvisoContenido() {
+  return (
+    <div className="a-card" style={{ fontSize: 14, lineHeight: 1.6, color: "var(--a-ink2)" }}>
+      <p style={{ marginTop: 0 }}>{AVISO_PRIVACIDAD_INTRO}</p>
+      {AVISO_PRIVACIDAD.map((s, i) => (
+        <section key={i}>
+          {s.titulo && <h2 style={{ fontSize: 16, margin: "18px 0 6px", color: "var(--a-ink)" }}>{s.titulo}</h2>}
+          {s.bloques.map((b, j) => typeof b === "string"
+            ? <p key={j} style={{ margin: "6px 0" }}>{b}</p>
+            : <ul key={j} style={{ margin: "6px 0 10px", paddingLeft: 20 }}>{b.lista.map((li, k) => <li key={k} style={{ margin: "3px 0" }}>{li}</li>)}</ul>)}
+        </section>
+      ))}
+      <p className="a-sub" style={{ fontSize: 12, marginTop: 18 }}>Última actualización: {AVISO_VERSION_LABEL}</p>
+    </div>
+  );
+}
+
 export function AvisoPrivacidad() {
   return (
     <Pantalla head={<AppHead atras titulo="Aviso de privacidad" />}>
       <div className="a-stack">
-        <h1 className="a-h1">Aviso de privacidad</h1>
-        {/* TODO(legal): sustituir por el texto aprobado por el abogado de WellPeak antes del lanzamiento. */}
-        <div className="a-card a-sub">El aviso de privacidad de WellPeak se publicará aquí en su versión aprobada.</div>
+        <div><div className="a-eyebrow">Legal</div><h1 className="a-h1">Aviso de privacidad integral</h1></div>
+        <a className="a-btn sec" href={AVISO_PDF_URL} target="_blank" rel="noopener noreferrer">Descargar en PDF</a>
+        <AvisoContenido />
+      </div>
+    </Pantalla>
+  );
+}
+
+/** Re-consentimiento: se muestra al entrar cuando el colaborador no ha aceptado la versión vigente. */
+export function AceptarAviso() {
+  const { refrescar } = useSesion();
+  const [ok, setOk] = useState(false);
+  const [enviando, setEnviando] = useState(false);
+  const nav = useNavigate();
+  async function aceptar() {
+    setEnviando(true);
+    await api.rpc("aceptar_aviso");
+    await refrescar();
+    nav("/", { replace: true });
+  }
+  return (
+    <Pantalla head={<AppHead titulo="Aviso de privacidad" />}>
+      <div className="a-stack">
+        <div><div className="a-eyebrow">Actualización</div><h1 className="a-h1">Actualizamos nuestro aviso de privacidad</h1>
+          <p className="a-sub">Antes de continuar, revisa y acepta el aviso de privacidad vigente ({AVISO_VERSION_LABEL}).</p></div>
+        <AvisoContenido />
+        <a className="a-link inline" href={AVISO_PDF_URL} target="_blank" rel="noopener noreferrer">Descargar en PDF</a>
+        <label className="lock-note" style={{ fontSize: 13 }}><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} /> <span>He leído y acepto el <Link className="a-link inline" to={AVISO_PRIVACIDAD_URL}>aviso de privacidad</Link> (versión {AVISO_VERSION_LABEL}).</span></label>
+        <button className="a-btn" onClick={aceptar} disabled={!ok || enviando}>{enviando ? "Guardando…" : "Aceptar y continuar"}</button>
       </div>
     </Pantalla>
   );
